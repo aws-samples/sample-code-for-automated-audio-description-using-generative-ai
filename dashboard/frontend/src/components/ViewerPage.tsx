@@ -105,6 +105,16 @@ function ViewerPage() {
         </div>
       )}
 
+      <p
+        className="flex-none text-xs text-[var(--on-surface-muted)]"
+        role="note"
+      >
+        Audio description in these videos is spoken by a synthetic voice
+        (Amazon Polly) reading narration written by a generative AI model.
+        Review it before publishing and tell your audience that a synthetic
+        voice is used.
+      </p>
+
       {selectedVideo && (
         <div className="flex-none">
           <DownloadsPanel video={selectedVideo} />

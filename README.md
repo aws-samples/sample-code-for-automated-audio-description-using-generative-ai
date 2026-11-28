@@ -4,7 +4,17 @@ A serverless pipeline that automatically generates **Descriptive Video Informati
 
 ## Why DVI Matters
 
-Audio description (also called Descriptive Video Information) is essential for making video content accessible to people who are blind or have low vision. Regulators and standards bodies require or recommend it across regions — for example, the FCC's audio-description rules for major US broadcasters, the CRTC's described-video requirements in Canada, and WCAG 2.1 Success Criterion 1.2.5 for web content. This sample demonstrates how generative AI can automate the historically expensive and time-consuming process of creating audio descriptions.
+Audio description (also called Descriptive Video Information) is essential for making video content accessible to people who are blind or have low vision. Regulators and standards bodies require or recommend it across regions. Examples include:
+
+- **United States:** the FCC's audio-description rules for major broadcasters and multichannel video programming distributors (47 CFR 79.3).
+- **Canada:** the CRTC's described-video requirements for broadcasters.
+- **European Union:** the [European Accessibility Act](https://eur-lex.europa.eu/eli/dir/2019/882/oj) (Directive (EU) 2019/882), which applies since 28 June 2025 and sets accessibility requirements for, among other things, services providing access to audiovisual media services.
+- **Spain:** [Ley 13/2022, de 7 de julio, General de Comunicación Audiovisual](https://www.boe.es/buscar/act.php?id=BOE-A-2022-11311), which sets accessibility obligations for audiovisual media service providers, including audio description (for example articles 101 and 104).
+- **Web content:** WCAG 2.1 Success Criterion 1.2.5 (Audio Description, Prerecorded).
+
+Which rules apply, and what they require, depends on the service, the provider and the market. This sample does not assess or claim compliance with any of them; it demonstrates how generative AI can automate the historically expensive and time-consuming process of creating audio descriptions.
+
+> **Synthetic voice.** The narration is written by a generative AI model (Anthropic Claude on Amazon Bedrock) and spoken by a synthetic voice (Amazon Polly). Tell your audience that the audio description uses a synthetic voice, and have a person review the narration before you publish it. The dashboard shows this notice on the Viewer page, and every run's `manifest.json`, WebVTT `NOTE` and DAPT file header carry the voice name and engine.
 
 ## Overview
 
@@ -15,6 +25,9 @@ This sample deploys a complete end-to-end system that:
 3. **Generates narration text** from visual analyses using Anthropic Claude Sonnet 5.5 on Amazon Bedrock
 4. **Synthesizes speech** from narration text using Amazon Polly generative voices
 5. **Mixes narration audio** back into the original video using FFmpeg
+6. **Writes delivery files**: the AD script as WebVTT and as W3C TTML2 DAPT, an AD-only audio stem, and the mixed audio normalised to EBU R128 (-23 LUFS, -1 dBTP)
+
+Transcription, narration and voice language are chosen per run (default `en-US` with the `Matthew` voice). Ten languages are available, including Spanish (Spain) with the `Lucia` or `Sergio` generative voices.
 
 It includes a web dashboard (React + TypeScript) for triggering the pipeline, viewing results, and estimating per-execution costs.
 
@@ -45,7 +58,7 @@ This is the web dashboard deployed — the Viewer page plays a processed video a
 5. **Analyze** — Twelve Labs Pegasus describes the visual content in each clip
 6. **Generate DVI** — Claude generates concise, accessibility-focused narration text from each analysis
 7. **Synthesize** — Amazon Polly (generative engine, configurable voice) converts narration text to speech, constrained to fit within the silence duration
-8. **Mix** — FFmpeg positions each narration audio at the correct timestamp and mixes it into the original video
+8. **Mix and deliver** — FFmpeg positions each narration audio at the correct timestamp and mixes it into the original video, then writes the delivery files (see [Delivery formats](#delivery-formats))
 9. **Write Summary** — Records a structured per-execution summary (aggregate metrics + per-segment PASS/FAIL fit check) to Amazon DynamoDB, and writes a human-readable text report to Amazon S3
 
 For a deeper, function-by-function explanation of the pipeline and the rationale behind each design choice, see the [backend Lambda guide](backend/LAMBDAS.md).
@@ -78,19 +91,49 @@ Models and the narration voice are configured at deploy time, either as CDK cont
 | Narration model | `claudeModelId` | `CLAUDE_MODEL_ID` | `us.anthropic.claude-sonnet-5-5` | `global.anthropic.claude-sonnet-5-5` is slightly cheaper. |
 | Claude thinking mode | `claudeThinkingType` | `CLAUDE_THINKING_TYPE` | `between_tools` | Sonnet 5.5's lowest thinking setting (it cannot be disabled). Use `adaptive` to let the model reason, or `none` for Sonnet 4.5 and older. |
 | Claude effort | `claudeEffort` | `CLAUDE_EFFORT` | `low` | `low`, `medium`, `high`, or `none`. |
-| Polly voice | `pollyVoiceId` | `POLLY_VOICE_ID` | `Matthew` | Any Polly voice ID, for example `Joanna` (en-US), `Lucia` or `Sergio` (es-ES), `Amy` (en-GB). |
+| Default narration language | `defaultLanguageCode` | `DEFAULT_LANGUAGE_CODE` | `en-US` | Used when a run does not pass `language_code`. |
+| Polly voice | `pollyVoiceId` | `POLLY_VOICE_ID` | `Matthew` | Default voice when a run does not pass `voice_id` and the voice belongs to the run's language; otherwise the language's first voice is used. |
 | Polly engine | `pollyEngine` | `POLLY_ENGINE` | `generative` | `generative`, `long-form`, `neural`, or `standard`. Falls back down that list if the voice does not support the engine. |
-| Polly language code | `pollyLanguageCode` | `POLLY_LANGUAGE_CODE` | Polly default | Only needed for bilingual voices. |
+| Polly language code | `pollyLanguageCode` | `POLLY_LANGUAGE_CODE` | Polly default | Only used by direct invocations without a `language` object; runs pass their own language code. |
 
-Example: narrate in Spanish with a generative voice:
+### Choosing the language per run
 
-```bash
-POLLY_VOICE_ID=Sergio ./deploy.sh
-# or, after the first deploy:
-npx cdk deploy DviPipelineStack -c pollyVoiceId=Sergio
+Each execution can set the language for transcription, narration and voice. In the dashboard, pick **Narration language** and **Voice** on the Process page. When starting the state machine directly, add `language_code` and, optionally, `voice_id` to the input:
+
+```json
+{"video_id": "sample", "bucket": "<BucketName>", "min_silence_duration": 4, "language_code": "es-ES", "voice_id": "Lucia"}
 ```
 
+| Language | `language_code` | Voices (first is the default) |
+| --- | --- | --- |
+| English (United States) | `en-US` | Matthew, Ruth, Danielle, Stephen |
+| English (United Kingdom) | `en-GB` | Brian, Amy |
+| Spanish (Spain) | `es-ES` | Lucia, Sergio |
+| Spanish (United States) | `es-US` | Lupe, Pedro |
+| Spanish (Mexico) | `es-MX` | Mia, Andres |
+| French (France) | `fr-FR` | Lea, Remi |
+| French (Canada) | `fr-CA` | Gabrielle, Liam |
+| German (Germany) | `de-DE` | Vicki, Daniel |
+| Italian (Italy) | `it-IT` | Bianca |
+| Portuguese (Brazil) | `pt-BR` | Camila |
+
+Every listed voice has a Polly generative variant, and the neural engine is the fallback. The visual analysis from Pegasus stays in English; Claude writes the narration directly in the chosen language. The list is defined in `backend/lambdas/validate_input/lambda_function.py` (and mirrored in `dashboard/frontend/src/languages.ts`); the first pipeline step rejects anything else.
+
 Both Bedrock models are paid per use through AWS Marketplace; Pegasus input is billed per second of video, Claude per token (thinking tokens count as output tokens), Polly per character at the engine's rate.
+
+## Delivery formats
+
+Each run writes the mixed video to `final/<video_id>-<timestamp>.mp4` and these files to `deliverables/<video_id>-<timestamp>/`. All of them can be downloaded from the Viewer page.
+
+| File | Content |
+| --- | --- |
+| `ad-script.vtt` | AD script as [WebVTT](https://www.w3.org/TR/webvtt1/), one cue per narration, for an HTML `<track kind="descriptions">`. |
+| `ad-script.dapt.ttml` | AD script as a [W3C DAPT](https://www.w3.org/TR/dapt/) (Dubbing and Audio description Profiles of TTML2) As-recorded Script. Each Script Event references its span of `ad-stem.wav`. DAPT is a W3C Candidate Recommendation Draft, so details can still change. |
+| `ad-stem.wav` | Narration only on silence, programme length, 48 kHz 24-bit mono, at the same gain as in the mix. |
+| `mix-r128.wav` | Programme audio plus narration, normalised to EBU R128 (-23 LUFS integrated, -1 dBTP maximum true peak) with FFmpeg `loudnorm` in two passes, 48 kHz 24-bit. |
+| `manifest.json` | Language, voice and engine, the structure checks of both scripts, and the loudness measured on the delivered `mix-r128.wav`. |
+
+The structure checks (`validate_webvtt`, `validate_dapt` in `backend/lambdas/mix_audio_tracks/ad_formats.py`) cover the constraints the serialiser relies on, such as the DAPT content profile designator, `xml:lang`, Script Type, Script Represents, Script Event identifiers and clock-time expressions. They are not a full DAPT conformance validator.
 
 ## Deployment
 
@@ -168,7 +211,7 @@ aws s3 cp your-video.mp4 s3://$BUCKET_NAME/input/your-video.mp4
 The dashboard URL is printed in the deployment outputs. It provides three pages:
 
 - **Process** — Upload an input video and start a pipeline execution (a cost estimate is shown before you confirm)
-- **Viewer** — Browse processed videos, watch them with DVI narration, and inspect per-segment detail
+- **Viewer** — Browse processed videos, watch them with DVI narration, inspect per-segment detail, and download the AD script, stem and R128 mix
 - **Cost Estimation** — View per-execution cost estimation breakdowns across all AWS services used
 
 ### 4. Trigger the Pipeline
@@ -176,9 +219,10 @@ The dashboard URL is printed in the deployment outputs. It provides three pages:
 From the Process page in the dashboard:
 
 1. Select an input video
-2. Click "Trigger Pipeline"
-3. Confirm the execution (a cost estimate is shown)
-4. Monitor progress in real-time
+2. Choose the narration language and voice (default English (United States), Matthew)
+3. Click "Trigger Pipeline"
+4. Confirm the execution (a cost estimate is shown)
+5. Monitor progress in real-time
 
 ## Project Structure
 
@@ -205,7 +249,7 @@ From the Process page in the dashboard:
 │   │   ├── analyze_silence_segment/  # Visual analysis (Pegasus)
 │   │   ├── generate_dvi/        # Narration text generation (Claude)
 │   │   ├── synthesize_audio/    # Text-to-speech (Polly)
-│   │   ├── mix_audio_tracks/    # Mix DVI into video (FFmpeg)
+│   │   ├── mix_audio_tracks/    # Mix DVI into video, write AD script/stem/R128 mix (FFmpeg)
 │   │   ├── record_execution_summary/ # Store structured processing summary (DynamoDB)
 │   │   └── generate_summary_report/  # Write human-readable summary report (S3)
 │   └── layers/
@@ -247,7 +291,7 @@ npx cdk destroy --all --force
 
 - **Video file size**: Maximum 8 GB (Lambda ephemeral storage constraint). For larger files, re-encode at a lower bitrate or extend the FFmpeg steps to use ECS Fargate.
 - **Video duration**: Maximum 8 hours (Amazon Transcribe limit). The pipeline validates both size and duration before processing.
-- **Language**: Currently supports English (`en-US`) only for transcription. Modify the `LanguageCode` in `transcribe_video` for other languages.
+- **Language**: Ten languages are configured (see [Choosing the language per run](#choosing-the-language-per-run)). One language per run: dialogue in other languages is transcribed with the run's language model, which can misplace speech and silence boundaries. The narration word budget per second of silence is a per-language heuristic; check the PASS/FAIL fit badges.
 - **Silence threshold**: Minimum silence duration defaults to 4 seconds and is configurable per pipeline run from the dashboard's Process page (the default lives in `silence_detection/lambda_function.py`). Shorter silences are skipped.
 - **Sequential processing**: Silence segments are analyzed one at a time. For videos with many silence gaps, consider using Step Functions Distributed Map for parallel processing.
 - **Input format**: Only MP4 files are supported. Files must be placed in the `input/` prefix of the S3 bucket.
