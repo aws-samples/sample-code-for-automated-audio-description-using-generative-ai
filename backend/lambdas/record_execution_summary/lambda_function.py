@@ -25,6 +25,10 @@ def lambda_handler(event, context):
     bucket = event["bucket"]
     execution_id = context.aws_request_id
 
+    # Language and voice for this execution (set by ValidateInput). The engine
+    # actually used comes from the synthesis metadata below.
+    language = event.get("language") or {}
+
     # Get silences data
     silence_key = f"transcribe/{video_id}/silences.json"
     silence_obj = s3.get_object(Bucket=bucket, Key=silence_key)
@@ -38,7 +42,8 @@ def lambda_handler(event, context):
     # Get audio metadata
     audio_key = f"audio/{video_id}/audio-metadata.json"
     audio_obj = s3.get_object(Bucket=bucket, Key=audio_key)
-    audio_files = json.loads(audio_obj["Body"].read())["audio_files"]
+    audio_meta = json.loads(audio_obj["Body"].read())
+    audio_files = audio_meta["audio_files"]
 
     # Build segment details
     segment_details = []
@@ -84,6 +89,13 @@ def lambda_handler(event, context):
             "segments_failed": len(failed_segments),
         },
         "segments": segment_details,
+        "language": {
+            "language_code": language.get("language_code") or audio_meta.get("language_code") or "en-US",
+            "language_name": language.get("language_name", ""),
+            "voice_id": audio_meta.get("voice_id") or language.get("voice_id", ""),
+            "polly_engine": audio_meta.get("engine_used", ""),
+            "synthetic_voice": True,
+        },
     }
 
     table.put_item(Item=item)

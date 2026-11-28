@@ -38,6 +38,8 @@ DEFAULT_CLAUDE_THINKING_TYPE = "between_tools"
 DEFAULT_CLAUDE_EFFORT = "low"
 DEFAULT_POLLY_VOICE_ID = "Matthew"
 DEFAULT_POLLY_ENGINE = "generative"
+# Default narration language when an execution does not pass language_code.
+DEFAULT_LANGUAGE_CODE = "en-US"
 
 INFERENCE_PROFILE_PREFIXES = ("us.", "global.", "eu.", "apac.", "jp.", "au.", "ca.", "us-gov.")
 
@@ -113,6 +115,7 @@ class PipelineStack(Stack):
         polly_voice_id = self._config("pollyVoiceId", "POLLY_VOICE_ID", DEFAULT_POLLY_VOICE_ID)
         polly_engine = self._config("pollyEngine", "POLLY_ENGINE", DEFAULT_POLLY_ENGINE)
         polly_language_code = self._config("pollyLanguageCode", "POLLY_LANGUAGE_CODE", "")
+        default_language_code = self._config("defaultLanguageCode", "DEFAULT_LANGUAGE_CODE", DEFAULT_LANGUAGE_CODE)
 
         # ======================== IAM ROLE (shared) ========================
         lambda_role = iam.Role(
@@ -179,13 +182,16 @@ class PipelineStack(Stack):
 
         # Validation (uses FFmpeg for duration probe)
         self.validate_input_fn = self._create_lambda(
-            "ValidateInput", "validate_input", lambda_role, common_env,
+            "ValidateInput", "validate_input", lambda_role,
+            {**common_env, "DEFAULT_LANGUAGE_CODE": default_language_code,
+             "DEFAULT_VOICE_ID": polly_voice_id},
             ffmpeg=True, memory=1024, timeout=120,
         )
 
         # Transcription and silence detection
         self.transcribe_video_fn = self._create_lambda(
-            "TranscribeVideo", "transcribe_video", lambda_role, common_env,
+            "TranscribeVideo", "transcribe_video", lambda_role,
+            {**common_env, "DEFAULT_LANGUAGE_CODE": default_language_code},
             timeout=900,
         )
 
@@ -272,6 +278,7 @@ class PipelineStack(Stack):
                     "video_id": sfn.JsonPath.string_at("$.video_id"),
                     "bucket": sfn.JsonPath.string_at("$.bucket"),
                     "min_silence_duration": sfn.JsonPath.number_at("$.min_silence_duration"),
+                    "language": sfn.JsonPath.object_at("$.language"),
                 }),
                 result_path=f"$.{name.lower().replace(' ', '_')}_result",
                 retry_on_service_exceptions=True,
@@ -285,6 +292,7 @@ class PipelineStack(Stack):
             payload=sfn.TaskInput.from_object({
                 "video_id": sfn.JsonPath.string_at("$.video_id"),
                 "bucket": sfn.JsonPath.string_at("$.bucket"),
+                "language": sfn.JsonPath.object_at("$.language"),
             }),
             result_path="$.transcribe",
             result_selector={
@@ -351,9 +359,31 @@ class PipelineStack(Stack):
 
         wait_30s.next(check_transcribe).next(is_done)
 
+        # ValidateInput receives the whole execution input so the optional
+        # language_code / voice_id fields can be absent (a JSONPath reference
+        # to a missing field fails the state). It returns the resolved
+        # settings, which ResolveLanguage copies to $.language for every later
+        # step. The result path stays "validateinput_result" because the
+        # dashboard cost report reads duration_seconds from it.
+        validate_input = tasks.LambdaInvoke(
+            self,
+            "ValidateInput",
+            lambda_function=self.validate_input_fn,
+            payload=sfn.TaskInput.from_json_path_at("$"),
+            result_path="$.validateinput_result",
+            retry_on_service_exceptions=True,
+        )
+        resolve_language = sfn.Pass(
+            self,
+            "ResolveLanguage",
+            input_path="$.validateinput_result.Payload.language",
+            result_path="$.language",
+        )
+
         # Full pipeline
         chain = (
-            invoke_step("ValidateInput", self.validate_input_fn)
+            validate_input
+            .next(resolve_language)
             .next(start_transcribe)
             .next(is_done)
         )
@@ -373,6 +403,7 @@ class PipelineStack(Stack):
         CfnOutput(self, "PegasusModelId", value=pegasus_model_id)
         CfnOutput(self, "ClaudeModelId", value=claude_model_id)
         CfnOutput(self, "PollyVoice", value=f"{polly_voice_id} ({polly_engine})")
+        CfnOutput(self, "DefaultLanguageCode", value=default_language_code)
 
     def _config(self, context_key, env_key, default):
         """Resolve a setting from CDK context, then the environment, then a default."""

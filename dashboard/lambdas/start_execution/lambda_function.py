@@ -19,6 +19,12 @@ CORS_HEADERS = {
 # Allow alphanumeric, hyphens, and underscores only
 VIDEO_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_\-]{0,127}$")
 
+# Optional language inputs. Only the format is checked here; ValidateInput (the
+# first pipeline step) checks the value against the supported language list and
+# fails the execution with a clear message before any paid step runs.
+LANGUAGE_CODE_PATTERN = re.compile(r"^[a-z]{2}-[A-Z]{2}$")
+VOICE_ID_PATTERN = re.compile(r"^[A-Za-z]{2,20}$")
+
 # Default minimum silence gap (seconds)
 DEFAULT_MIN_SILENCE = 4.0
 
@@ -61,17 +67,42 @@ def lambda_handler(event, context):
             "body": json.dumps({"error": "min_silence_duration must be between 2 and 30 seconds."}),
         }
 
+    language_code = body.get("language_code")
+    voice_id = body.get("voice_id")
+    if language_code is not None and (
+        not isinstance(language_code, str) or not LANGUAGE_CODE_PATTERN.match(language_code)
+    ):
+        return {
+            "statusCode": 400,
+            "headers": CORS_HEADERS,
+            "body": json.dumps({"error": "language_code must look like en-US or es-ES."}),
+        }
+    if voice_id is not None and (
+        not isinstance(voice_id, str) or not VOICE_ID_PATTERN.match(voice_id)
+    ):
+        return {
+            "statusCode": 400,
+            "headers": CORS_HEADERS,
+            "body": json.dumps({"error": "voice_id must be a Polly voice name such as Matthew or Lucia."}),
+        }
+
+    execution_input = {
+        "video_id": video_id,
+        "bucket": BUCKET,
+        "min_silence_duration": min_silence_duration,
+    }
+    if language_code:
+        execution_input["language_code"] = language_code
+    if voice_id:
+        execution_input["voice_id"] = voice_id
+
     timestamp = int(time.time())
 
     try:
         response = sfn.start_execution(
             stateMachineArn=STATE_MACHINE_ARN,
             name=f"{video_id}-{timestamp}",
-            input=json.dumps({
-                "video_id": video_id,
-                "bucket": BUCKET,
-                "min_silence_duration": min_silence_duration,
-            }),
+            input=json.dumps(execution_input),
         )
 
         return {

@@ -33,6 +33,13 @@ export interface ProcessingSummary {
     total_silence_duration: number;
   };
   segments: SegmentSummaryDetail[];
+  language?: {
+    language_code: string;
+    language_name?: string;
+    voice_id?: string;
+    polly_engine?: string;
+    synthetic_voice?: boolean;
+  };
 }
 
 export interface AppState {

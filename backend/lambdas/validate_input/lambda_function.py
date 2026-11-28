@@ -5,6 +5,11 @@ Checks:
 - File size within Lambda processing limits (< 8 GB)
 - Video duration within Transcribe limits (< 8 hours)
 
+Also resolves the per-execution language settings (Transcribe language code,
+Polly voice and narration language) from the optional ``language_code`` and
+``voice_id`` execution inputs, so every later step reads one validated
+``language`` object instead of re-validating.
+
 Stores metadata for downstream steps and cost calculation.
 """
 import json
@@ -18,6 +23,59 @@ s3 = boto3.client("s3")
 FFMPEG_PATH = "/opt/bin/ffmpeg"
 
 VIDEO_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_\-]{0,127}$")
+
+DEFAULT_LANGUAGE_CODE = os.environ.get("DEFAULT_LANGUAGE_CODE", "en-US")
+DEFAULT_VOICE_ID = os.environ.get("DEFAULT_VOICE_ID", "Matthew")
+
+# Supported narration languages. Every language code is supported by Amazon
+# Transcribe batch jobs, and every listed voice supports the Polly generative
+# engine and the neural engine (the fallback) in us-east-1 (checked with
+# `aws polly describe-voices --engine generative|neural` on 2026-11-28).
+# The first voice is the language default. words_per_second sets the narration
+# word budget (silence seconds x rate); it is a heuristic that reflects longer
+# average word length in Romance and Germanic languages than in English.
+LANGUAGES = {
+    "en-US": {"name": "English (United States)", "voices": ["Matthew", "Ruth", "Danielle", "Stephen"], "words_per_second": 2.5},
+    "en-GB": {"name": "English (United Kingdom)", "voices": ["Brian", "Amy"], "words_per_second": 2.5},
+    "es-ES": {"name": "Spanish (Spain, Castilian)", "voices": ["Lucia", "Sergio"], "words_per_second": 2.2},
+    "es-US": {"name": "Spanish (United States)", "voices": ["Lupe", "Pedro"], "words_per_second": 2.2},
+    "es-MX": {"name": "Spanish (Mexico)", "voices": ["Mia", "Andres"], "words_per_second": 2.2},
+    "fr-FR": {"name": "French (France)", "voices": ["Lea", "Remi"], "words_per_second": 2.3},
+    "fr-CA": {"name": "French (Canada)", "voices": ["Gabrielle", "Liam"], "words_per_second": 2.3},
+    "de-DE": {"name": "German (Germany)", "voices": ["Vicki", "Daniel"], "words_per_second": 2.0},
+    "it-IT": {"name": "Italian (Italy)", "voices": ["Bianca"], "words_per_second": 2.3},
+    "pt-BR": {"name": "Portuguese (Brazil)", "voices": ["Camila"], "words_per_second": 2.3},
+}
+
+
+def resolve_language(event):
+    """Return the validated language settings for this execution.
+
+    ``language_code`` and ``voice_id`` are optional inputs. A missing language
+    means the default (en-US); a missing voice means the language's first voice.
+    Raises ValueError for an unsupported language or a voice that does not
+    belong to the language, so the execution fails before any paid step runs.
+    """
+    language_code = (event.get("language_code") or DEFAULT_LANGUAGE_CODE).strip()
+    if language_code not in LANGUAGES:
+        raise ValueError(
+            f"Unsupported language_code {language_code!r}. "
+            f"Supported: {', '.join(sorted(LANGUAGES))}"
+        )
+    entry = LANGUAGES[language_code]
+    default_voice = DEFAULT_VOICE_ID if DEFAULT_VOICE_ID in entry["voices"] else entry["voices"][0]
+    voice_id = (event.get("voice_id") or default_voice).strip()
+    if voice_id not in entry["voices"]:
+        raise ValueError(
+            f"Voice {voice_id!r} is not configured for {language_code}. "
+            f"Choose one of: {', '.join(entry['voices'])}"
+        )
+    return {
+        "language_code": language_code,
+        "language_name": entry["name"],
+        "voice_id": voice_id,
+        "words_per_second": entry["words_per_second"],
+    }
 
 # Processing limits (based on Lambda ephemeral storage and service quotas)
 MAX_FILE_SIZE_BYTES = 8 * 1024 * 1024 * 1024  # 8 GB (Lambda /tmp is 10 GB, need headroom)
@@ -58,6 +116,8 @@ def lambda_handler(event, context):
 
     if not VIDEO_ID_PATTERN.match(video_id):
         raise ValueError(f"Invalid video_id format: {video_id!r}")
+
+    language = resolve_language(event)
 
     video_key = f"input/{video_id}.mp4"
 
@@ -102,6 +162,7 @@ def lambda_handler(event, context):
         "file_size_bytes": file_size_bytes,
         "duration_seconds": duration,
         "duration_formatted": f"{int(duration // 3600):02d}:{int((duration % 3600) // 60):02d}:{duration % 60:05.2f}",
+        "language": language,
     }
 
     metadata_key = f"metadata/{video_id}/input-metadata.json"
@@ -117,4 +178,5 @@ def lambda_handler(event, context):
         "bucket": bucket,
         "duration_seconds": duration,
         "file_size_bytes": file_size_bytes,
+        "language": language,
     }

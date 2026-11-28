@@ -116,11 +116,18 @@ export async function uploadVideo(
 export async function startExecution(
   videoId: string,
   minSilenceDuration?: number,
+  language?: { languageCode?: string; voiceId?: string },
 ): Promise<{ execution_arn: string; start_date: string }> {
   const headers = await authHeaders();
   const body: Record<string, unknown> = { video_id: videoId };
   if (minSilenceDuration !== undefined) {
     body.min_silence_duration = minSilenceDuration;
+  }
+  if (language?.languageCode) {
+    body.language_code = language.languageCode;
+  }
+  if (language?.voiceId) {
+    body.voice_id = language.voiceId;
   }
   const res = await fetch(`${API_BASE}/trigger/executions`, {
     method: "POST",

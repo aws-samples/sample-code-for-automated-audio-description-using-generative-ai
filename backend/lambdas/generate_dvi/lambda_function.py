@@ -20,6 +20,11 @@ Narration text is guaranteed non-empty: the handler reads every ``text`` block
 (not only ``content[0]``), retries once with a larger ``max_tokens`` when the
 model stops on ``max_tokens`` without text, and finally falls back to a trimmed
 sentence of the visual analysis.
+
+The narration language comes from the execution's ``language`` object (set by
+ValidateInput; default en-US). The visual analyses from Pegasus stay in English;
+Claude writes the narration directly in the target language, and the word
+budget uses the language's ``words_per_second`` rate.
 """
 import json
 import os
@@ -69,6 +74,47 @@ Additional guidance — apply only when it fits within the word limit and after 
 - Give direction relative to the viewer when it matters (e.g., "to the left of the doorway").
 - Mention setting, time of day, or weather only when meaningful to the scene.
 - Do not censor: describe sensitive content (violence, intimacy) plainly and factually, with word choice appropriate to the audience."""
+
+
+DEFAULT_LANGUAGE = {
+    "language_code": "en-US",
+    "language_name": "English (United States)",
+    "words_per_second": 2.5,
+}
+
+# Last-resort narration for non-English runs. The analysis-sentence fallback is
+# English (Pegasus output), so other languages use a neutral phrase instead.
+GENERIC_FALLBACK = {
+    "en": "Scene continues.",
+    "es": "La escena continúa.",
+    "fr": "La scène continue.",
+    "de": "Die Szene geht weiter.",
+    "it": "La scena continua.",
+    "pt": "A cena continua.",
+}
+
+
+def resolve_language(event):
+    """Merge the execution's language object over the en-US default."""
+    language = dict(DEFAULT_LANGUAGE)
+    language.update({k: v for k, v in (event.get("language") or {}).items() if v})
+    return language
+
+
+def is_english(language):
+    return language["language_code"].lower().startswith("en")
+
+
+def language_instruction(language):
+    """Prompt lines that set the output language (empty for English)."""
+    if is_english(language):
+        return ""
+    return (
+        f"- Write the narration in {language['language_name']} "
+        f"(language code {language['language_code']}), using natural, idiomatic wording for that "
+        "audience. The visual analysis and the examples in these instructions are in English; "
+        "do not translate word for word and do not include any English.\n"
+    )
 
 
 def build_request_body(prompt, max_tokens):
@@ -124,8 +170,10 @@ def hard_trim(text, max_words):
     return kept.rstrip(",;:") + "."
 
 
-def fallback_narration(analysis_text, max_words):
+def fallback_narration(analysis_text, max_words, language=None):
     """Last-resort narration built from the analysis so the segment is never silent."""
+    if language and not is_english(language):
+        return GENERIC_FALLBACK.get(language["language_code"][:2].lower(), GENERIC_FALLBACK["en"])
     sentence = re.split(r"(?<=[.!?])\s+", analysis_text.strip())[0] if analysis_text else ""
     words = sentence.split()
     if not words:
@@ -147,14 +195,17 @@ def invoke_claude(prompt, max_tokens):
     return extract_text(result), result.get("usage", {}), result.get("stop_reason")
 
 
-def shorten_prompt(narration, max_words):
+def shorten_prompt(narration, max_words, language=None):
     """Ask the model to cut an over-budget narration down to the word limit."""
+    language_line = ""
+    if language and not is_english(language):
+        language_line = f" Keep it in {language['language_name']}."
     return f"""The following audio description narration is {len(narration.split())} words, but it must fit a pause in dialogue and the hard limit is {max_words} words.
 
 Narration:
 {narration}
 
-Rewrite it in at most {max_words} words. Keep the information most essential for comprehension, drop secondary detail first, keep present tense and third person, and do not add anything new. Reply with the narration text only."""
+Rewrite it in at most {max_words} words. Keep the information most essential for comprehension, drop secondary detail first, keep present tense and third person, and do not add anything new.{language_line} Reply with the narration text only."""
 
 
 def previous_narration_block(previous):
@@ -171,6 +222,8 @@ Do not repeat setting or character details it already established unless the sce
 def lambda_handler(event, context):
     video_id = event["video_id"]
     bucket = event["bucket"]
+    language = resolve_language(event)
+    words_per_second = float(language["words_per_second"])
 
     # Get silences
     silence_key = f"transcribe/{video_id}/silences.json"
@@ -203,7 +256,7 @@ def lambda_handler(event, context):
         if not analysis:
             continue
 
-        max_words = max(3, int(silence["duration"] * 2.5))
+        max_words = max(3, int(silence["duration"] * words_per_second))
         prompt = f"""You are writing audio description (AD) narration for a video, following international accessibility standards (FCC, CRTC/Canadian Audio Description Guidelines, WCAG 2.1 SC 1.2.5).
 
 Visual analysis of this segment:
@@ -222,7 +275,7 @@ Write the audio description narration following these rules:
 - Write a single flowing sentence or two short sentences — no bullet points
 - Do not start with "We see" or "The screen shows"
 - Reply with the narration text only, no preamble, labels, or quotation marks
-
+{language_instruction(language)}
 {COMPLEMENTARY_GUIDANCE}
 
 Narration:"""
@@ -257,7 +310,7 @@ Narration:"""
                     f"Narration at {silence['start']:.1f}s is {len(dvi_text.split())} words "
                     f"(limit {max_words}); asking for a shorter version"
                 )
-                shorter, usage, _ = invoke_claude(shorten_prompt(dvi_text, max_words), CLAUDE_MAX_TOKENS)
+                shorter, usage, _ = invoke_claude(shorten_prompt(dvi_text, max_words, language), CLAUDE_MAX_TOKENS)
                 bedrock_input_tokens += usage.get("input_tokens", 0)
                 bedrock_output_tokens += usage.get("output_tokens", 0)
                 bedrock_thinking_tokens += (
@@ -275,7 +328,7 @@ Narration:"""
 
         if not dvi_text:
             # Never leave a gap silent or emit an error string to Polly.
-            dvi_text = fallback_narration(analysis.get("analysis", ""), max_words)
+            dvi_text = fallback_narration(analysis.get("analysis", ""), max_words, language)
             fallback_count += 1
             print(f"Using fallback narration at {silence['start']:.1f}s: {dvi_text}")
 
@@ -293,7 +346,11 @@ Narration:"""
         Bucket=bucket,
         Key=output_key,
         Body=json.dumps(
-            {"model_id": CLAUDE_MODEL_ID, "segments": dvi_segments}, indent=2
+            {
+                "model_id": CLAUDE_MODEL_ID,
+                "language_code": language["language_code"],
+                "segments": dvi_segments,
+            }, indent=2
         ),
     )
 
@@ -304,6 +361,7 @@ Narration:"""
         "dvi_segments": len(dvi_segments),
         "cost_metadata": {
             "model_id": CLAUDE_MODEL_ID,
+            "language_code": language["language_code"],
             "bedrock_input_tokens": bedrock_input_tokens,
             "bedrock_output_tokens": bedrock_output_tokens,
             "bedrock_thinking_tokens": bedrock_thinking_tokens,

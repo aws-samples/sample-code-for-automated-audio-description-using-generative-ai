@@ -7,6 +7,10 @@ requested engine, Polly raises ``EngineNotSupportedException`` and the function
 falls back automatically through ``neural`` and then ``standard``. The engine
 actually used is recorded per segment and in ``cost_metadata`` so the cost
 report can price each character at the right rate.
+
+The voice and language come from the execution's ``language`` object (set by
+ValidateInput from the ``language_code``/``voice_id`` inputs); the environment
+values are the defaults for direct invocations without one.
 """
 import json
 import os
@@ -35,21 +39,21 @@ def _fallback_engines(engine):
     return ["neural", "standard"]
 
 
-def synthesize(text, engine):
-    """Call Polly once with the configured voice and the given engine."""
+def synthesize(text, engine, voice_id=VOICE_ID, language_code=LANGUAGE_CODE):
+    """Call Polly once with the given voice, language and engine."""
     params = {
         "Text": text,
         "TextType": "text",
         "OutputFormat": "mp3",
-        "VoiceId": VOICE_ID,
+        "VoiceId": voice_id,
         "Engine": engine,
     }
-    if LANGUAGE_CODE:
-        params["LanguageCode"] = LANGUAGE_CODE
+    if language_code:
+        params["LanguageCode"] = language_code
     return polly.synthesize_speech(**params)
 
 
-def synthesize_with_fallback(text, preferred_engine):
+def synthesize_with_fallback(text, preferred_engine, voice_id=VOICE_ID, language_code=LANGUAGE_CODE):
     """Synthesize `text`, falling back to lesser engines the voice supports.
 
     Returns (response, engine_used).
@@ -58,15 +62,15 @@ def synthesize_with_fallback(text, preferred_engine):
     last_error = None
     for engine in engines:
         try:
-            return synthesize(text, engine), engine
+            return synthesize(text, engine, voice_id, language_code), engine
         except polly.exceptions.EngineNotSupportedException as e:
-            print(f"Voice {VOICE_ID} does not support engine '{engine}': {e}")
+            print(f"Voice {voice_id} does not support engine '{engine}': {e}")
             last_error = e
         except polly.exceptions.ValidationException as e:
             # Some voice/engine mismatches surface as a ValidationException.
             if "engine" not in str(e).lower():
                 raise
-            print(f"Voice {VOICE_ID} rejected engine '{engine}': {e}")
+            print(f"Voice {voice_id} rejected engine '{engine}': {e}")
             last_error = e
     raise last_error
 
@@ -74,6 +78,9 @@ def synthesize_with_fallback(text, preferred_engine):
 def lambda_handler(event, context):
     video_id = event["video_id"]
     bucket = event["bucket"]
+    language = event.get("language") or {}
+    voice_id = language.get("voice_id") or VOICE_ID
+    language_code = language.get("language_code") or LANGUAGE_CODE
 
     dvi_key = f"dvi/{video_id}/dvi-segments.json"
     dvi_obj = s3.get_object(Bucket=bucket, Key=dvi_key)
@@ -93,9 +100,11 @@ def lambda_handler(event, context):
     for i, segment in enumerate(segments):
         # Use plain text. The generate_dvi step already constrains text length
         # to fit the gap.
-        response, engine_used = synthesize_with_fallback(segment["dvi_text"], engine_in_use)
+        response, engine_used = synthesize_with_fallback(
+            segment["dvi_text"], engine_in_use, voice_id, language_code
+        )
         if engine_used != engine_in_use:
-            print(f"Falling back from engine '{engine_in_use}' to '{engine_used}' for voice {VOICE_ID}")
+            print(f"Falling back from engine '{engine_in_use}' to '{engine_used}' for voice {voice_id}")
             engine_in_use = engine_used
 
         # Billed characters for this segment. Plain text means this equals the
@@ -139,7 +148,7 @@ def lambda_handler(event, context):
             "silence_duration": segment["duration"],
             "actual_audio_duration": actual_audio_duration,
             "text": segment["dvi_text"],
-            "voice_id": VOICE_ID,
+            "voice_id": voice_id,
             "engine": engine_used,
         })
 
@@ -149,7 +158,8 @@ def lambda_handler(event, context):
         Key=metadata_key,
         Body=json.dumps(
             {
-                "voice_id": VOICE_ID,
+                "voice_id": voice_id,
+                "language_code": language_code,
                 "engine_requested": ENGINE,
                 "engine_used": engine_in_use,
                 "audio_files": audio_files,
@@ -164,7 +174,8 @@ def lambda_handler(event, context):
         "bucket": bucket,
         "audio_files_generated": len(audio_files),
         "cost_metadata": {
-            "polly_voice_id": VOICE_ID,
+            "polly_voice_id": voice_id,
+            "polly_language_code": language_code,
             "polly_engine": engine_in_use,
             "polly_characters": polly_characters,
             "polly_characters_by_engine": polly_characters_by_engine,
