@@ -1,13 +1,54 @@
-"""Generate DVI narration text from visual segment analyses using Claude."""
+"""Generate DVI narration text from visual segment analyses using Claude.
+
+Model: Anthropic Claude Sonnet 5.5 via a Bedrock inference profile
+(``us.anthropic.claude-sonnet-5-5`` by default).
+
+Claude 5-family models differ from Sonnet 4.5 in two ways that matter here:
+
+* **Adaptive thinking is on by default.** A request that omits ``thinking``
+  spends output tokens on reasoning (billed as output tokens) and can exhaust a
+  small ``max_tokens`` before any narration text is produced, leaving the text
+  block empty. Sonnet 5.5 rejects ``{"type": "disabled"}``; the lowest setting
+  is ``{"type": "between_tools"}`` combined with ``output_config.effort`` of
+  ``low``/``medium``/``high``. See
+  https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-adaptive-thinking.html
+* **``temperature`` is deprecated** and returns a ValidationException, so the
+  request omits it unless ``CLAUDE_TEMPERATURE`` is set explicitly (for older
+  model IDs).
+
+Narration text is guaranteed non-empty: the handler reads every ``text`` block
+(not only ``content[0]``), retries once with a larger ``max_tokens`` when the
+model stops on ``max_tokens`` without text, and finally falls back to a trimmed
+sentence of the visual analysis.
+"""
 import json
 import os
+import re
 
 import boto3
 
 s3 = boto3.client("s3")
-CLAUDE_MODEL_ID = os.environ.get(
-    "CLAUDE_MODEL_ID", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-)
+CLAUDE_MODEL_ID = os.environ.get("CLAUDE_MODEL_ID", "us.anthropic.claude-sonnet-5-5")
+
+
+def _setting(name, default):
+    """Read an env setting; "none"/"off" (any case) means "omit this field"."""
+    value = os.environ.get(name, default)
+    return "" if value.strip().lower() in ("", "none", "off") else value.strip()
+
+
+# Thinking configuration. "between_tools" turns off up-front thinking on Sonnet
+# 5.5 (its lowest setting); "adaptive" lets the model decide; "none" sends no
+# thinking field (use that for Sonnet 4.5 and earlier, which do not support
+# adaptive thinking).
+CLAUDE_THINKING_TYPE = _setting("CLAUDE_THINKING_TYPE", "between_tools")
+# Effort for adaptive/between_tools thinking: low | medium | high. "none" omits it.
+CLAUDE_EFFORT = _setting("CLAUDE_EFFORT", "low")
+# Deprecated on Claude 5-family models. Leave empty unless using an older model.
+CLAUDE_TEMPERATURE = os.environ.get("CLAUDE_TEMPERATURE", "")
+# Hard cap on thinking + text. Narration is < 60 words, so 1024 is generous;
+# the retry doubles it in case adaptive thinking is enabled.
+CLAUDE_MAX_TOKENS = int(os.environ.get("CLAUDE_MAX_TOKENS", "1024"))
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 bedrock = boto3.client("bedrock-runtime", region_name=REGION)
 
@@ -30,6 +71,64 @@ Additional guidance — apply only when it fits within the word limit and after 
 - Do not censor: describe sensitive content (violence, intimacy) plainly and factually, with word choice appropriate to the audience."""
 
 
+def build_request_body(prompt, max_tokens):
+    """Build the Messages API body for the configured Claude model."""
+    body = {
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if CLAUDE_THINKING_TYPE:
+        body["thinking"] = {"type": CLAUDE_THINKING_TYPE}
+    if CLAUDE_EFFORT:
+        # effort lives in output_config, not inside thinking (400 otherwise).
+        body["output_config"] = {"effort": CLAUDE_EFFORT}
+    if CLAUDE_TEMPERATURE:
+        body["temperature"] = float(CLAUDE_TEMPERATURE)
+    return body
+
+
+def extract_text(result):
+    """Join all text blocks of a Messages API response (skips thinking blocks)."""
+    parts = [
+        block.get("text", "")
+        for block in result.get("content", [])
+        if block.get("type") == "text"
+    ]
+    return "".join(parts).strip()
+
+
+def clean_narration(text):
+    """Strip a leading 'Narration:' label and wrapping quotes the model may add."""
+    text = re.sub(r"^\s*narration\s*:\s*", "", text, flags=re.IGNORECASE).strip()
+    if len(text) >= 2 and text[0] in "\"'“" and text[-1] in "\"'”":
+        text = text[1:-1].strip()
+    return text
+
+
+def fallback_narration(analysis_text, max_words):
+    """Last-resort narration built from the analysis so the segment is never silent."""
+    sentence = re.split(r"(?<=[.!?])\s+", analysis_text.strip())[0] if analysis_text else ""
+    words = sentence.split()
+    if not words:
+        return "Scene continues."
+    if len(words) > max_words:
+        sentence = " ".join(words[:max_words]).rstrip(",;:") + "."
+    return sentence
+
+
+def invoke_claude(prompt, max_tokens):
+    """Invoke the model once; return (text, usage, stop_reason)."""
+    response = bedrock.invoke_model(
+        modelId=CLAUDE_MODEL_ID,
+        contentType="application/json",
+        accept="application/json",
+        body=json.dumps(build_request_body(prompt, max_tokens)),
+    )
+    result = json.loads(response["body"].read().decode())
+    return extract_text(result), result.get("usage", {}), result.get("stop_reason")
+
+
 def lambda_handler(event, context):
     video_id = event["video_id"]
     bucket = event["bucket"]
@@ -47,6 +146,8 @@ def lambda_handler(event, context):
     dvi_segments = []
     bedrock_input_tokens = 0
     bedrock_output_tokens = 0
+    bedrock_thinking_tokens = 0
+    fallback_count = 0
 
     for silence in silences:
         analysis = next(
@@ -61,6 +162,7 @@ def lambda_handler(event, context):
         if not analysis:
             continue
 
+        max_words = max(3, int(silence["duration"] * 2.5))
         prompt = f"""You are writing audio description (AD) narration for a video, following international accessibility standards (FCC, CRTC/Canadian Audio Description Guidelines, WCAG 2.1 SC 1.2.5).
 
 Visual analysis of this segment:
@@ -75,37 +177,46 @@ Write the audio description narration following these rules:
 - Be objective, simple, and succinct
 - Prioritize information essential for comprehension
 - Match the tone and style of the content
-- Maximum {int(silence['duration'] * 2.5)} words (narration at natural conversational pace of ~150 words per minute)
+- Maximum {max_words} words (narration at natural conversational pace of ~150 words per minute)
 - Write a single flowing sentence or two short sentences — no bullet points
 - Do not start with "We see" or "The screen shows"
+- Reply with the narration text only, no preamble, labels, or quotation marks
 
 {COMPLEMENTARY_GUIDANCE}
 
 Narration:"""
 
-        request_body = {
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": 200,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.3,
-        }
-
+        dvi_text = ""
         try:
-            response = bedrock.invoke_model(
-                modelId=CLAUDE_MODEL_ID,
-                contentType="application/json",
-                accept="application/json",
-                body=json.dumps(request_body),
-            )
-            result = json.loads(response["body"].read().decode())
-            dvi_text = result["content"][0]["text"].strip()
-            # Accumulate Bedrock (Claude) token usage for cost reporting.
-            # Errored invocations skip this block and contribute 0.
-            usage = result.get("usage", {})
+            dvi_text, usage, stop_reason = invoke_claude(prompt, CLAUDE_MAX_TOKENS)
             bedrock_input_tokens += usage.get("input_tokens", 0)
             bedrock_output_tokens += usage.get("output_tokens", 0)
+            bedrock_thinking_tokens += (
+                usage.get("output_tokens_details", {}).get("thinking_tokens", 0)
+            )
+            if not dvi_text:
+                # Thinking (if enabled) or a max_tokens stop consumed the budget
+                # before any text was emitted. Retry once with more headroom.
+                print(
+                    f"Empty narration at {silence['start']:.1f}s "
+                    f"(stop_reason={stop_reason}); retrying with larger max_tokens"
+                )
+                dvi_text, usage, stop_reason = invoke_claude(prompt, CLAUDE_MAX_TOKENS * 4)
+                bedrock_input_tokens += usage.get("input_tokens", 0)
+                bedrock_output_tokens += usage.get("output_tokens", 0)
+                bedrock_thinking_tokens += (
+                    usage.get("output_tokens_details", {}).get("thinking_tokens", 0)
+                )
+            dvi_text = clean_narration(dvi_text)
         except Exception as e:
-            dvi_text = f"Error: {e}"
+            print(f"Claude error at {silence['start']:.1f}s: {e}")
+            dvi_text = ""
+
+        if not dvi_text:
+            # Never leave a gap silent or emit an error string to Polly.
+            dvi_text = fallback_narration(analysis.get("analysis", ""), max_words)
+            fallback_count += 1
+            print(f"Using fallback narration at {silence['start']:.1f}s: {dvi_text}")
 
         dvi_segments.append({
             "start": silence["start"],
@@ -118,7 +229,9 @@ Narration:"""
     s3.put_object(
         Bucket=bucket,
         Key=output_key,
-        Body=json.dumps({"segments": dvi_segments}, indent=2),
+        Body=json.dumps(
+            {"model_id": CLAUDE_MODEL_ID, "segments": dvi_segments}, indent=2
+        ),
     )
 
     return {
@@ -127,7 +240,10 @@ Narration:"""
         "bucket": bucket,
         "dvi_segments": len(dvi_segments),
         "cost_metadata": {
+            "model_id": CLAUDE_MODEL_ID,
             "bedrock_input_tokens": bedrock_input_tokens,
             "bedrock_output_tokens": bedrock_output_tokens,
+            "bedrock_thinking_tokens": bedrock_thinking_tokens,
+            "fallback_narrations": fallback_count,
         },
     }

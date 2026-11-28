@@ -1,4 +1,13 @@
-"""Synthesize DVI narration text to speech using Amazon Polly."""
+"""Synthesize DVI narration text to speech using Amazon Polly.
+
+Engine and voice are configurable (``POLLY_ENGINE``, ``POLLY_VOICE_ID``,
+optional ``POLLY_LANGUAGE_CODE``). The default is the ``generative`` engine with
+the ``Matthew`` (en-US) voice. If the chosen voice does not support the
+requested engine, Polly raises ``EngineNotSupportedException`` and the function
+falls back automatically through ``neural`` and then ``standard``. The engine
+actually used is recorded per segment and in ``cost_metadata`` so the cost
+report can price each character at the right rate.
+"""
 import json
 import os
 from io import BytesIO
@@ -9,6 +18,57 @@ from mutagen.mp3 import MP3
 s3 = boto3.client("s3")
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 polly = boto3.client("polly", region_name=REGION)
+
+VOICE_ID = os.environ.get("POLLY_VOICE_ID", "Matthew")
+ENGINE = os.environ.get("POLLY_ENGINE", "generative")
+# Optional; only needed for bilingual voices. Empty means Polly's default.
+LANGUAGE_CODE = os.environ.get("POLLY_LANGUAGE_CODE", "")
+
+# Fallback order when a voice does not support the requested engine.
+ENGINE_FALLBACK_ORDER = ["generative", "long-form", "neural", "standard"]
+
+
+def _fallback_engines(engine):
+    """Engines to try after `engine`, in order of decreasing quality."""
+    if engine in ENGINE_FALLBACK_ORDER:
+        return ENGINE_FALLBACK_ORDER[ENGINE_FALLBACK_ORDER.index(engine) + 1:]
+    return ["neural", "standard"]
+
+
+def synthesize(text, engine):
+    """Call Polly once with the configured voice and the given engine."""
+    params = {
+        "Text": text,
+        "TextType": "text",
+        "OutputFormat": "mp3",
+        "VoiceId": VOICE_ID,
+        "Engine": engine,
+    }
+    if LANGUAGE_CODE:
+        params["LanguageCode"] = LANGUAGE_CODE
+    return polly.synthesize_speech(**params)
+
+
+def synthesize_with_fallback(text, preferred_engine):
+    """Synthesize `text`, falling back to lesser engines the voice supports.
+
+    Returns (response, engine_used).
+    """
+    engines = [preferred_engine] + _fallback_engines(preferred_engine)
+    last_error = None
+    for engine in engines:
+        try:
+            return synthesize(text, engine), engine
+        except polly.exceptions.EngineNotSupportedException as e:
+            print(f"Voice {VOICE_ID} does not support engine '{engine}': {e}")
+            last_error = e
+        except polly.exceptions.ValidationException as e:
+            # Some voice/engine mismatches surface as a ValidationException.
+            if "engine" not in str(e).lower():
+                raise
+            print(f"Voice {VOICE_ID} rejected engine '{engine}': {e}")
+            last_error = e
+    raise last_error
 
 
 def lambda_handler(event, context):
@@ -22,22 +82,21 @@ def lambda_handler(event, context):
     audio_files = []
     # Accumulate Polly-billed characters for cost reporting. Synthesis uses
     # TextType="text" (no SSML), so billed characters equal len(dvi_text).
+    # Characters are also broken down per engine because generative, neural and
+    # standard are priced differently.
     polly_characters = 0
+    polly_characters_by_engine = {}
+    # Once a fallback happens, keep using the engine that worked so every
+    # segment is voiced consistently and we do not pay a failed call per clip.
+    engine_in_use = ENGINE
 
     for i, segment in enumerate(segments):
-        # Use 80% of available silence to leave breathing room
-        target_duration = segment["duration"] * 0.8
-        max_duration_seconds = max(2, int(target_duration))
-
-        # Use plain text with neural voice for natural-sounding speech.
-        # The generate_dvi step already constrains text length to fit the gap.
-        response = polly.synthesize_speech(
-            Text=segment["dvi_text"],
-            TextType="text",
-            OutputFormat="mp3",
-            VoiceId="Matthew",
-            Engine="neural",
-        )
+        # Use plain text. The generate_dvi step already constrains text length
+        # to fit the gap.
+        response, engine_used = synthesize_with_fallback(segment["dvi_text"], engine_in_use)
+        if engine_used != engine_in_use:
+            print(f"Falling back from engine '{engine_in_use}' to '{engine_used}' for voice {VOICE_ID}")
+            engine_in_use = engine_used
 
         # Billed characters for this segment. Plain text means this equals the
         # input length; cross-check the x-amzn-RequestCharacters response header
@@ -54,6 +113,9 @@ def lambda_handler(event, context):
             except (TypeError, ValueError):
                 pass
         polly_characters += billed_chars
+        polly_characters_by_engine[engine_used] = (
+            polly_characters_by_engine.get(engine_used, 0) + billed_chars
+        )
 
         audio_data = response["AudioStream"].read()
 
@@ -77,13 +139,23 @@ def lambda_handler(event, context):
             "silence_duration": segment["duration"],
             "actual_audio_duration": actual_audio_duration,
             "text": segment["dvi_text"],
+            "voice_id": VOICE_ID,
+            "engine": engine_used,
         })
 
     metadata_key = f"audio/{video_id}/audio-metadata.json"
     s3.put_object(
         Bucket=bucket,
         Key=metadata_key,
-        Body=json.dumps({"audio_files": audio_files}, indent=2),
+        Body=json.dumps(
+            {
+                "voice_id": VOICE_ID,
+                "engine_requested": ENGINE,
+                "engine_used": engine_in_use,
+                "audio_files": audio_files,
+            },
+            indent=2,
+        ),
     )
 
     return {
@@ -91,5 +163,10 @@ def lambda_handler(event, context):
         "video_id": video_id,
         "bucket": bucket,
         "audio_files_generated": len(audio_files),
-        "cost_metadata": {"polly_characters": polly_characters},
+        "cost_metadata": {
+            "polly_voice_id": VOICE_ID,
+            "polly_engine": engine_in_use,
+            "polly_characters": polly_characters,
+            "polly_characters_by_engine": polly_characters_by_engine,
+        },
     }

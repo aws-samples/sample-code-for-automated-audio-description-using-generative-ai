@@ -27,6 +27,28 @@ from constructs import Construct
 BACKEND_LAMBDAS_DIR = os.path.join(os.path.dirname(__file__), "..", "backend", "lambdas")
 FFMPEG_LAYER_DIR = os.path.join(os.path.dirname(__file__), "..", "backend", "layers", "ffmpeg")
 
+# Default models and voice. Override with CDK context (-c pegasusModelId=...) or
+# the matching environment variable at synth time.
+# Pegasus 1.5 is cross-Region-inference only: the ID must be a geo/global profile.
+DEFAULT_PEGASUS_MODEL_ID = "us.twelvelabs.pegasus-1-5-v1:0"
+DEFAULT_CLAUDE_MODEL_ID = "us.anthropic.claude-sonnet-5-5"
+# Sonnet 5.5 cannot disable thinking; "between_tools" + "low" is its lowest
+# setting. Set claudeThinkingType=none and claudeEffort=none for Sonnet 4.5 or older.
+DEFAULT_CLAUDE_THINKING_TYPE = "between_tools"
+DEFAULT_CLAUDE_EFFORT = "low"
+DEFAULT_POLLY_VOICE_ID = "Matthew"
+DEFAULT_POLLY_ENGINE = "generative"
+
+INFERENCE_PROFILE_PREFIXES = ("us.", "global.", "eu.", "apac.", "jp.", "au.", "ca.", "us-gov.")
+
+
+def _base_model_id(model_id: str) -> str:
+    """Strip a cross-Region inference profile prefix to get the foundation model ID."""
+    for prefix in INFERENCE_PROFILE_PREFIXES:
+        if model_id.startswith(prefix):
+            return model_id[len(prefix):]
+    return model_id
+
 
 class PipelineStack(Stack):
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
@@ -81,6 +103,17 @@ class PipelineStack(Stack):
             compatible_architectures=[lambda_.Architecture.X86_64],
         )
 
+        # ======================== MODEL / VOICE CONFIG ========================
+        # Every value can be overridden with `cdk deploy -c key=value` or an
+        # environment variable of the same name as the Lambda env var.
+        pegasus_model_id = self._config("pegasusModelId", "PEGASUS_MODEL_ID", DEFAULT_PEGASUS_MODEL_ID)
+        claude_model_id = self._config("claudeModelId", "CLAUDE_MODEL_ID", DEFAULT_CLAUDE_MODEL_ID)
+        claude_thinking_type = self._config("claudeThinkingType", "CLAUDE_THINKING_TYPE", DEFAULT_CLAUDE_THINKING_TYPE)
+        claude_effort = self._config("claudeEffort", "CLAUDE_EFFORT", DEFAULT_CLAUDE_EFFORT)
+        polly_voice_id = self._config("pollyVoiceId", "POLLY_VOICE_ID", DEFAULT_POLLY_VOICE_ID)
+        polly_engine = self._config("pollyEngine", "POLLY_ENGINE", DEFAULT_POLLY_ENGINE)
+        polly_language_code = self._config("pollyLanguageCode", "POLLY_LANGUAGE_CODE", "")
+
         # ======================== IAM ROLE (shared) ========================
         lambda_role = iam.Role(
             self,
@@ -107,18 +140,23 @@ class PipelineStack(Stack):
             )
         )
 
-        # Bedrock access (scoped to specific model inference profiles)
+        # Bedrock access (scoped to the configured model inference profiles and
+        # their underlying foundation models). Cross-Region inference profiles
+        # route to other Regions, hence the "*" Region on the foundation-model
+        # ARNs. Both geo ("us.") and "global." profiles are allowed so the model
+        # ID can be switched via context without an IAM change.
+        bedrock_resources = []
+        for model_id in (pegasus_model_id, claude_model_id):
+            base_id = _base_model_id(model_id)
+            for prefix in ("us", "global", "eu", "apac"):
+                bedrock_resources.append(
+                    f"arn:aws:bedrock:{self.region}:{self.account}:inference-profile/{prefix}.{base_id}"
+                )
+            bedrock_resources.append(f"arn:aws:bedrock:*::foundation-model/{base_id}")
         lambda_role.add_to_policy(
             iam.PolicyStatement(
                 actions=["bedrock:InvokeModel"],
-                resources=[
-                    f"arn:aws:bedrock:{self.region}:{self.account}:inference-profile/us.twelvelabs.pegasus-1-2-v1:0",
-                    f"arn:aws:bedrock:{self.region}:{self.account}:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                    f"arn:aws:bedrock:*::foundation-model/us.twelvelabs.pegasus-1-2-v1:0",
-                    f"arn:aws:bedrock:*::foundation-model/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                    f"arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
-                    f"arn:aws:bedrock:*::foundation-model/twelvelabs.pegasus-1-2-v1:0",
-                ],
+                resources=bedrock_resources,
             )
         )
 
@@ -134,11 +172,6 @@ class PipelineStack(Stack):
         self.table.grant_write_data(lambda_role)
 
         # ======================== LAMBDA FUNCTIONS ========================
-        pegasus_inference_profile_arn = (
-            f"arn:aws:bedrock:{self.region}:{self.account}"
-            f":inference-profile/us.twelvelabs.pegasus-1-2-v1:0"
-        )
-
         common_env = {
             "BUCKET_NAME": self.bucket.bucket_name,
         }
@@ -168,18 +201,22 @@ class PipelineStack(Stack):
 
         self.analyze_silence_segment_fn = self._create_lambda(
             "AnalyzeSilenceSegment", "analyze_silence_segment", lambda_role,
-            {**common_env, "PEGASUS_MODEL_ID": "us.twelvelabs.pegasus-1-2-v1:0",
-             "PEGASUS_INFERENCE_PROFILE_ARN": pegasus_inference_profile_arn},
+            {**common_env, "PEGASUS_MODEL_ID": pegasus_model_id},
         )
 
         # DVI generation and synthesis
         self.generate_dvi_fn = self._create_lambda(
             "GenerateDVI", "generate_dvi", lambda_role,
-            {**common_env, "CLAUDE_MODEL_ID": "us.anthropic.claude-sonnet-4-5-20250929-v1:0"},
+            {**common_env, "CLAUDE_MODEL_ID": claude_model_id,
+             "CLAUDE_THINKING_TYPE": claude_thinking_type,
+             "CLAUDE_EFFORT": claude_effort},
         )
 
         self.synthesize_audio_fn = self._create_lambda(
-            "SynthesizeAudio", "synthesize_audio", lambda_role, common_env,
+            "SynthesizeAudio", "synthesize_audio", lambda_role,
+            {**common_env, "POLLY_VOICE_ID": polly_voice_id,
+             "POLLY_ENGINE": polly_engine,
+             "POLLY_LANGUAGE_CODE": polly_language_code},
             pip_install=True,
         )
 
@@ -332,6 +369,16 @@ class PipelineStack(Stack):
         CfnOutput(self, "BucketName", value=self.bucket.bucket_name)
         CfnOutput(self, "TableName", value=self.table.table_name)
         CfnOutput(self, "StateMachineArn", value=self.state_machine.state_machine_arn)
+        CfnOutput(self, "PegasusModelId", value=pegasus_model_id)
+        CfnOutput(self, "ClaudeModelId", value=claude_model_id)
+        CfnOutput(self, "PollyVoice", value=f"{polly_voice_id} ({polly_engine})")
+
+    def _config(self, context_key, env_key, default):
+        """Resolve a setting from CDK context, then the environment, then a default."""
+        value = self.node.try_get_context(context_key)
+        if value is None or value == "":
+            value = os.environ.get(env_key, "")
+        return str(value) if value not in (None, "") else default
 
     def _create_lambda(
         self, id_suffix, lambda_dir, role, environment,

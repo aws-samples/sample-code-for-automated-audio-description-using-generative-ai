@@ -11,9 +11,9 @@ Audio description (also called Descriptive Video Information) is essential for m
 This sample deploys a complete end-to-end system that:
 
 1. **Detects silence gaps** in video audio tracks using Amazon Transcribe
-2. **Analyzes visual content** during those gaps using the Twelve Labs Pegasus video understanding model via Amazon Bedrock
-3. **Generates narration text** from visual analyses using Claude on Amazon Bedrock
-4. **Synthesizes speech** from narration text using Amazon Polly
+2. **Analyzes visual content** during those gaps using the Twelve Labs Pegasus 1.5 video understanding model via Amazon Bedrock
+3. **Generates narration text** from visual analyses using Anthropic Claude Sonnet 5.5 on Amazon Bedrock
+4. **Synthesizes speech** from narration text using Amazon Polly generative voices
 5. **Mixes narration audio** back into the original video using FFmpeg
 
 It includes a web dashboard (React + TypeScript) for triggering the pipeline, viewing results, and estimating per-execution costs.
@@ -44,7 +44,7 @@ This is the web dashboard deployed — the Viewer page plays a processed video a
 4. **Extract Segments** — For each silence gap, extracts a video clip with configurable context padding (default: 5s before, 2s after the gap) so the AI model understands the visual narrative
 5. **Analyze** — Twelve Labs Pegasus describes the visual content in each clip
 6. **Generate DVI** — Claude generates concise, accessibility-focused narration text from each analysis
-7. **Synthesize** — Amazon Polly converts narration text to speech, constrained to fit within the silence duration
+7. **Synthesize** — Amazon Polly (generative engine, configurable voice) converts narration text to speech, constrained to fit within the silence duration
 8. **Mix** — FFmpeg positions each narration audio at the correct timestamp and mixes it into the original video
 9. **Write Summary** — Records a structured per-execution summary (aggregate metrics + per-segment PASS/FAIL fit check) to Amazon DynamoDB, and writes a human-readable text report to Amazon S3
 
@@ -58,14 +58,39 @@ For a deeper, function-by-function explanation of the pipeline and the rationale
 - **Python 3.12+** (for CDK and Lambda functions)
 - **curl** (for downloading the FFmpeg binary)
 - **Amazon Bedrock model access** enabled for (the deploy script attempts to enable these automatically — see [Enabling Bedrock Model Access](#enabling-bedrock-model-access)):
-  - Twelve Labs Pegasus 1.2 (`us.twelvelabs.pegasus-1-2-v1:0`)
-  - Anthropic Claude Sonnet (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`)
+  - Twelve Labs Pegasus 1.5 (`us.twelvelabs.pegasus-1-5-v1:0`; cross-Region inference only, so a `us.` or `global.` profile ID is required)
+  - Anthropic Claude Sonnet 5.5 (`us.anthropic.claude-sonnet-5-5`)
+- **Amazon Polly generative voices** available in your Region for the chosen voice (default `Matthew`, en-US). The pipeline falls back to the neural engine automatically if the voice has no generative variant.
 
 ### Enabling Bedrock Model Access
 
-In most cases you don't need to do this by hand. As part of `./deploy.sh`, a preflight step **checks whether your account already has access** to the two models the pipeline needs — Twelve Labs Pegasus 1.2 and Anthropic Claude Sonnet — and, if access is missing, **requests it for you automatically** (including the one-time first-use agreement the Anthropic model requires, since both models are offered through AWS Marketplace).
+In most cases you don't need to do this by hand. As part of `./deploy.sh`, a preflight step **checks whether your account already has access** to the two models the pipeline needs — Twelve Labs Pegasus 1.5 and Anthropic Claude Sonnet 5.5 — and, if access is missing, **requests it for you automatically** (including the one-time first-use agreement the Anthropic model requires, since both models are offered through AWS Marketplace). It also checks that the configured Polly voice supports the requested engine.
 
 This step is best-effort and safe to re-run. If it can't complete on its own — for example, your credentials lack Marketplace subscribe permissions or your AWS CLI is older than the required version — it prints a warning and lets the deployment continue, so you can grant access manually.
+
+### Choosing models and voice
+
+Models and the narration voice are configured at deploy time, either as CDK context (`-c key=value`) or as environment variables that `deploy.sh` and `cdk deploy` both read. Defaults are in `infrastructure/pipeline_stack.py`.
+
+| Setting | CDK context key | Environment variable | Default | Notes |
+| --- | --- | --- | --- | --- |
+| Video understanding model | `pegasusModelId` | `PEGASUS_MODEL_ID` | `us.twelvelabs.pegasus-1-5-v1:0` | Must be a geo/global inference profile ID. `global.twelvelabs.pegasus-1-5-v1:0` also works. |
+| Narration model | `claudeModelId` | `CLAUDE_MODEL_ID` | `us.anthropic.claude-sonnet-5-5` | `global.anthropic.claude-sonnet-5-5` is slightly cheaper. |
+| Claude thinking mode | `claudeThinkingType` | `CLAUDE_THINKING_TYPE` | `between_tools` | Sonnet 5.5's lowest thinking setting (it cannot be disabled). Use `adaptive` to let the model reason, or `none` for Sonnet 4.5 and older. |
+| Claude effort | `claudeEffort` | `CLAUDE_EFFORT` | `low` | `low`, `medium`, `high`, or `none`. |
+| Polly voice | `pollyVoiceId` | `POLLY_VOICE_ID` | `Matthew` | Any Polly voice ID, for example `Joanna` (en-US), `Lucia` or `Sergio` (es-ES), `Amy` (en-GB). |
+| Polly engine | `pollyEngine` | `POLLY_ENGINE` | `generative` | `generative`, `long-form`, `neural`, or `standard`. Falls back down that list if the voice does not support the engine. |
+| Polly language code | `pollyLanguageCode` | `POLLY_LANGUAGE_CODE` | Polly default | Only needed for bilingual voices. |
+
+Example: narrate in Spanish with a generative voice:
+
+```bash
+POLLY_VOICE_ID=Sergio ./deploy.sh
+# or, after the first deploy:
+npx cdk deploy DviPipelineStack -c pollyVoiceId=Sergio
+```
+
+Both Bedrock models are paid per use through AWS Marketplace; Pegasus input is billed per second of video, Claude per token (thinking tokens count as output tokens), Polly per character at the engine's rate.
 
 ## Deployment
 
@@ -249,11 +274,11 @@ Send the entire video to Pegasus once for a high-level summary, then use that su
 
 | Pros                                                      | Cons                                                                                                           |
 | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Most coherent narrations — understands full narrative arc | Limited by Pegasus input: max 1 hour, < 2 GB                                                                   |
+| Most coherent narrations — understands full narrative arc | Limited by Pegasus input: max 2 hours, < 2 GB                                                                  |
 | Can reference characters, plot, setting by name           | Extra Pegasus call adds cost and latency                                                                       |
-| Best for episodic/narrative content                       | For videos > 1 hour, requires segmentation into overlapping chunks for summarization, then combining summaries |
+| Best for episodic/narrative content                       | For videos > 2 hours, requires segmentation into overlapping chunks for summarization, then combining summaries |
 
-**Handling videos longer than Pegasus limits (1 hour / 2 GB):** For the full-video-context approach, videos exceeding Pegasus limits require intelligent segmentation. Split the video into overlapping segments (e.g., 50-minute chunks with 5 minutes of overlap), summarize each segment independently, then combine the per-segment summaries using Claude. Both duration _and_ file size must be validated — a 45-minute 4K video could exceed 2 GB while being under the duration limit.
+**Handling videos longer than Pegasus limits (2 hours / 2 GB for Pegasus 1.5):** For the full-video-context approach, videos exceeding Pegasus limits require intelligent segmentation. Split the video into overlapping segments (e.g., 100-minute chunks with 5 minutes of overlap), summarize each segment independently, then combine the per-segment summaries using Claude. Both duration _and_ file size must be validated — a 45-minute 4K video could exceed 2 GB while being under the duration limit.
 
 ### Configuring This Sample
 
