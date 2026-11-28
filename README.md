@@ -335,6 +335,21 @@ The minimum silence gap threshold is configurable per pipeline run via the dashb
 
 Set both padding values to `0` to replicate the silence-only approach. Increase them for more narrative context.
 
+## Potential improvements
+
+These are not implemented in this sample.
+
+### Extended audio description
+
+The pipeline only narrates inside natural pauses in the dialogue. When a description does not fit, the narration is shortened (and, as a last resort, trimmed), so some visual information is dropped. Extended audio description instead pauses the video, plays the full description, and then resumes playback. [WCAG 2.1 Success Criterion 1.2.7 Extended Audio Description (Prerecorded)](https://www.w3.org/WAI/WCAG21/Understanding/extended-audio-description-prerecorded.html) (Level AAA) covers this case: "Where pauses in foreground audio are insufficient to allow audio descriptions to convey the sense of the video, extended audio description is provided for all prerecorded video content in synchronized media." Because pausing disrupts viewing for people who do not need the extra description, it is usually offered as an option or as a separate version.
+
+A possible approach:
+
+- In `generate_dvi`, keep the full narration when it is over the word budget and mark the segment as `extended` instead of shortening it.
+- In `mix_audio_tracks`, for each extended segment, freeze the video frame (or hold it with `tpad`) and insert silence in the programme audio for the extra narration length, shifting everything after it. Write the timing changes so captions and the AD script can be re-timed.
+- For web playback, keep the original video and have the player pause at each extended description (for example driven by WebVTT `descriptions` cues and the Web Speech or media APIs) instead of re-encoding.
+- Report extended segments separately in the summary, since they change the programme duration.
+
 ## Security
 
 The dashboard is protected by Amazon Cognito authentication. All API Gateway endpoints require a valid JWT token. Self-sign-up is disabled — users must be created by an administrator via the AWS CLI or Console.
