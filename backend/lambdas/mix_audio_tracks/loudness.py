@@ -7,8 +7,9 @@ per ITU-R BS.1770).
 Pass 1 measures the input. Pass 2 applies loudnorm with the measured values and
 ``linear=true``, so the whole programme gets one gain change and its dynamics
 are preserved. loudnorm itself falls back to dynamic mode when one linear gain
-cannot meet both targets (for example when the gain needed would push the true
-peak above -1 dBTP); the mode used is reported as ``normalization_type``. A
+cannot meet both targets (when the gain needed would push the true peak above
+-1 dBTP, or when the measured loudness range is above the LRA target); the mode
+used is reported as ``normalization_type``. A
 third, measure-only pass reads the loudness of the delivered file so the
 reported figures describe the output, not the filter's prediction.
 """
@@ -18,9 +19,12 @@ import subprocess
 
 TARGET_I = -23.0
 TARGET_TP = -1.0
-# loudnorm's LRA target. EBU R128 does not set a target LRA; a high value
-# keeps the filter in linear mode for programmes with a wide loudness range.
-TARGET_LRA = 20.0
+# loudnorm's LRA target. EBU R128 does not set a target LRA. loudnorm only
+# uses linear mode when the measured LRA is at or below this target, and in
+# dynamic mode it compresses the programme towards it. 50 LU is the filter's
+# maximum, so only the true-peak limit can force dynamic mode. (With 20 LU, a
+# film trailer measuring 20.3 LU was compressed in dynamic mode.)
+TARGET_LRA = 50.0
 
 
 def _run(cmd):
