@@ -38,6 +38,17 @@ export async function fetchVideoUrl(key: string): Promise<string> {
   return data.url;
 }
 
+export async function fetchDownloadUrl(key: string): Promise<string> {
+  const headers = await authHeaders();
+  const encodedKey = encodeURIComponent(key);
+  const res = await fetch(`${API_BASE}/videos/${encodedKey}/url?download=1`, {
+    headers,
+  });
+  if (!res.ok) throw new Error("Failed to get download link");
+  const data = await res.json();
+  return data.url;
+}
+
 export async function fetchSegments(videoId: string): Promise<DviSegment[]> {
   const headers = await authHeaders();
   const res = await fetch(`${API_BASE}/videos/${videoId}/segments`, { headers });

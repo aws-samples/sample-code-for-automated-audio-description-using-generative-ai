@@ -1,3 +1,9 @@
+export interface DeliverableFile {
+  key: string;
+  filename: string;
+  size_bytes: number;
+}
+
 export interface VideoEntry {
   key: string;
   filename: string;
@@ -5,6 +11,7 @@ export interface VideoEntry {
   video_id: string;
   last_modified: string;
   size_bytes: number;
+  deliverables?: DeliverableFile[];
 }
 
 export interface DviSegment {

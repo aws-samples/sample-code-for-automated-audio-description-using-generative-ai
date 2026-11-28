@@ -1,5 +1,11 @@
+"""Presigned GET URL for a processed video, an input video or a delivery file.
+
+Pass ?download=1 to get a URL that makes the browser save the file
+(Content-Disposition: attachment) instead of opening it.
+"""
 import json
 import os
+import re
 from urllib.parse import unquote
 
 import boto3
@@ -14,7 +20,8 @@ CORS_HEADERS = {
 }
 
 # Allowed S3 key prefixes for presigned URL generation
-ALLOWED_PREFIXES = ("final/", "input/")
+ALLOWED_PREFIXES = ("final/", "input/", "deliverables/")
+SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,200}$")
 
 
 def lambda_handler(event, context):
@@ -38,9 +45,22 @@ def lambda_handler(event, context):
                 "body": json.dumps({"error": "Invalid key"}),
             }
 
+        params = {"Bucket": BUCKET, "Key": key}
+        query = event.get("queryStringParameters") or {}
+        if query.get("download") in ("1", "true"):
+            filename = key.rsplit("/", 1)[-1]
+            if key.startswith("deliverables/"):
+                # deliverables/<run>/<file> -> <run>_<file>, so downloads
+                # from different runs do not overwrite each other.
+                filename = "_".join(key.split("/")[1:3])
+            if SAFE_FILENAME.match(filename):
+                params["ResponseContentDisposition"] = f'attachment; filename="{filename}"'
+            else:
+                params["ResponseContentDisposition"] = "attachment"
+
         url = s3.generate_presigned_url(
             "get_object",
-            Params={"Bucket": BUCKET, "Key": key},
+            Params=params,
             ExpiresIn=3600,
         )
 

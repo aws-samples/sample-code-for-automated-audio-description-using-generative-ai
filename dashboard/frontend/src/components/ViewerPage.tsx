@@ -5,6 +5,7 @@ import VideoSelector from "./VideoSelector";
 import VideoPlayer from "./VideoPlayer";
 import SegmentPanel from "./SegmentPanel";
 import SummaryBar from "./SummaryBar";
+import DownloadsPanel from "./DownloadsPanel";
 
 export interface VideoPlayerHandle {
   seekTo: (time: number) => void;
@@ -15,7 +16,6 @@ export type VideoPlayerRef = VideoPlayerHandle;
 function ViewerPage() {
   // Used by handleVideoSelect and SummaryBar integration
   const [selectedVideo, setSelectedVideo] = useState<VideoEntry | null>(null);
-  void selectedVideo;
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [segments, setSegments] = useState<DviSegment[]>([]);
   const [summary, setSummary] = useState<ProcessingSummary | null>(null);
@@ -102,6 +102,12 @@ function ViewerPage() {
       {summary && (
         <div className="flex-none">
           <SummaryBar summary={summary} />
+        </div>
+      )}
+
+      {selectedVideo && (
+        <div className="flex-none">
+          <DownloadsPanel video={selectedVideo} />
         </div>
       )}
 

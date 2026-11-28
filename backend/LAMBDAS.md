@@ -30,6 +30,7 @@ The state machine (`dvi-narration-pipeline`) runs these steps in order:
 | #   | Step (SFN state)       | Lambda dir                 | Memory  | Timeout | Layer / extras            |
 | --- | ---------------------- | -------------------------- | ------- | ------- | ------------------------- |
 | 1   | ValidateInput          | `validate_input`           | 1024 MB | 120 s   | FFmpeg layer              |
+| 1b  | ResolveLanguage (Pass) | —                          | —       | —       | copies `language` to `$`  |
 | 2   | StartTranscribe + poll | `transcribe_video`         | 512 MB  | 900 s   | —                         |
 | 3   | DetectSilences         | `silence_detection`        | 512 MB  | 300 s   | —                         |
 | 4   | ExtractSegments        | `extract_silence_segments` | 3008 MB | 900 s   | FFmpeg, 10 GB ephemeral   |
@@ -71,6 +72,15 @@ validated in seconds without a multi-gigabyte download. The duration it extracts
 persisted to `input-metadata.json` and reused downstream (notably by silence detection
 for trailing-silence math, and by the cost calculator).
 
+**Per-execution language.** The step receives the whole execution input, so the optional
+`language_code` and `voice_id` fields can be absent. `resolve_language` checks them
+against `LANGUAGES` (10 languages; every voice supports Polly generative and neural) and
+returns `{language_code, language_name, voice_id, words_per_second}`; an unsupported
+language or a voice from another language fails the execution here, before any paid
+step. Defaults: `en-US` and `Matthew` (stack context `defaultLanguageCode` and
+`pollyVoiceId`). The `ResolveLanguage` Pass state copies the object to `$.language`, and
+every later step receives it in its payload.
+
 ## 2. `transcribe_video` — dual-mode start/poll
 
 **Config:** 512 MB, 900 s.
@@ -91,7 +101,8 @@ cycle that repeats until status is `COMPLETED`. This keeps the Lambda short-live
 cheap (you don't pay Lambda compute while waiting) and moves the orchestration where it
 belongs.
 
-**Transcribe settings:** `LanguageCode="en-US"`, `ShowSpeakerLabels=True`,
+**Transcribe settings:** `LanguageCode` from `$.language.language_code` (default
+`en-US`), `ShowSpeakerLabels=True`,
 `MaxSpeakerLabels=10`. Speaker labels segment the audio by who's talking, which produces
 the `audio_segments` array the next step relies on.
 
@@ -360,7 +371,8 @@ header). The per-engine split lets the cost dashboard price a run that fell back
 
 **Config:** 3008 MB, 900 s, FFmpeg layer, **10 GB ephemeral storage**.
 **Reads:** `input/{video_id}.mp4`, `audio/{video_id}/audio-metadata.json` + the MP3s.
-**Writes:** `final/{video_id}-{timestamp}.mp4`.
+**Writes:** `final/{video_id}-{timestamp}.mp4` and `deliverables/{video_id}-{timestamp}/`
+(`ad-script.vtt`, `ad-script.dapt.ttml`, `ad-stem.wav`, `mix-r128.wav`, `manifest.json`).
 
 Downloads the original video and every narration clip, then uses an FFmpeg
 `filter_complex` to delay each narration clip to its timestamp and mix it onto the
@@ -380,6 +392,25 @@ off (with a slight `volume=1.5` boost on narration) keeps the original audio at 
 and the narration clearly audible. The video stream is copied (`-c:v copy`) — only audio is
 re-encoded — so mixing is fast and lossless for the picture. If there's no narration at
 all, the original is copied through unchanged.
+
+**Delivery files.** After the MP4, the same clips produce:
+
+- **AD script** from the clip start times and measured clip lengths (`ad_formats.py`):
+  WebVTT for an HTML `<track kind="descriptions">`, and a W3C
+  [DAPT](https://www.w3.org/TR/dapt/) As-recorded Script
+  (`daptm:scriptType="asRecorded"`, `daptm:scriptRepresents="visual.nonText"`). Each
+  Script Event is a `<div xml:id begin end daptm:represents>` with one `<p>` whose
+  `<audio src="ad-stem.wav" type="audio/wave" clipBegin clipEnd/>` points into the stem.
+  `validate_webvtt` and `validate_dapt` check the structure on every run; the results are
+  in `manifest.json` under `checks`.
+- **AD-only stem**: the same filter graph with the programme audio muted
+  (`volume=0`, `duration=first`), so the stem is exactly programme length and the
+  narration sits at the same gain as in the mix. 48 kHz, 24-bit, mono WAV.
+- **EBU R128 mix** (`loudness.py`): the mix is rendered to 32-bit float WAV, then
+  normalised with two-pass `loudnorm` (`I=-23`, `TP=-1`, measured values fed back,
+  `linear=true`) and measured again. The input and output loudness, the
+  `normalization_type` loudnorm used and a `within_tolerance` flag (±0.5 LU,
+  true peak ≤ -1 dBTP) are in `manifest.json` under `loudness`.
 
 ## 9. `record_execution_summary` — structured record + fit check
 
