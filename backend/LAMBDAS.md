@@ -249,6 +249,16 @@ Pegasus analysis is trimmed to the word budget and used instead (counted in
 `cost_metadata.fallback_narrations`). The prompt also asks for the narration text only, and
 a small cleanup strips a stray `Narration:` label or wrapping quotes.
 
+**Key decision — enforce the word budget after generation, and give the model
+continuity.** Sonnet 5.5 writes richer descriptions than 4.5 and, left to itself, overshoots
+the `duration × 2.5` cap on some segments (the first test run produced two FAIL clips that
+way). The prompt now states the cap as a hard limit and an 80 % target, and the code counts
+the words that come back: an over-budget narration gets one rewrite request
+(`shorten_prompt`) and, if still too long, a `hard_trim` to the limit at a sentence
+boundary. Each occurrence is counted in `cost_metadata.shortened_narrations`. The prompt
+also includes the narration spoken for the previous gap so consecutive descriptions don't
+restate "In a dim boxing gym…" every few seconds, which both reads better and saves words.
+
 **Key decision — budget the words to the available silence.** Narration has to fit inside
 the gap or it will collide with dialogue. The prompt caps length based on the gap
 duration at a natural speaking rate (~150 wpm):

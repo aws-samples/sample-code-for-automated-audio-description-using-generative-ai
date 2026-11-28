@@ -106,6 +106,19 @@ def clean_narration(text):
     return text
 
 
+def hard_trim(text, max_words):
+    """Cut text to max_words, preferring to end at a sentence boundary."""
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    kept = " ".join(words[:max_words])
+    # If a sentence ends inside the kept part, stop there instead of mid-sentence.
+    last_end = max(kept.rfind(". "), kept.rfind("! "), kept.rfind("? "))
+    if last_end > len(kept) // 2:
+        return kept[: last_end + 1]
+    return kept.rstrip(",;:") + "."
+
+
 def fallback_narration(analysis_text, max_words):
     """Last-resort narration built from the analysis so the segment is never silent."""
     sentence = re.split(r"(?<=[.!?])\s+", analysis_text.strip())[0] if analysis_text else ""
@@ -129,6 +142,27 @@ def invoke_claude(prompt, max_tokens):
     return extract_text(result), result.get("usage", {}), result.get("stop_reason")
 
 
+def shorten_prompt(narration, max_words):
+    """Ask the model to cut an over-budget narration down to the word limit."""
+    return f"""The following audio description narration is {len(narration.split())} words, but it must fit a pause in dialogue and the hard limit is {max_words} words.
+
+Narration:
+{narration}
+
+Rewrite it in at most {max_words} words. Keep the information most essential for comprehension, drop secondary detail first, keep present tense and third person, and do not add anything new. Reply with the narration text only."""
+
+
+def previous_narration_block(previous):
+    """Continuity context so consecutive narrations do not restate the setting."""
+    if not previous:
+        return ""
+    return f"""
+Narration already spoken for the previous gap (at {previous['start']:.1f} seconds):
+"{previous['dvi_text']}"
+Do not repeat setting or character details it already established unless the scene has changed; continue from it.
+"""
+
+
 def lambda_handler(event, context):
     video_id = event["video_id"]
     bucket = event["bucket"]
@@ -148,6 +182,8 @@ def lambda_handler(event, context):
     bedrock_output_tokens = 0
     bedrock_thinking_tokens = 0
     fallback_count = 0
+    shortened_count = 0
+    previous = None
 
     for silence in silences:
         analysis = next(
@@ -170,14 +206,14 @@ Visual analysis of this segment:
 
 Timestamp: {silence['start']:.1f} seconds
 Available silence duration: {silence['duration']:.1f} seconds
-
+{previous_narration_block(previous)}
 Write the audio description narration following these rules:
 - Describe only what is seen — never interpret motivations, emotions, or meaning
 - Use present tense, third person
 - Be objective, simple, and succinct
 - Prioritize information essential for comprehension
 - Match the tone and style of the content
-- Maximum {max_words} words (narration at natural conversational pace of ~150 words per minute)
+- Hard limit: {max_words} words (narration at a natural pace of ~150 words per minute); aim for fewer, around {max(3, int(max_words * 0.8))}, so the voice finishes before dialogue resumes
 - Write a single flowing sentence or two short sentences — no bullet points
 - Do not start with "We see" or "The screen shows"
 - Reply with the narration text only, no preamble, labels, or quotation marks
@@ -208,6 +244,26 @@ Narration:"""
                     usage.get("output_tokens_details", {}).get("thinking_tokens", 0)
                 )
             dvi_text = clean_narration(dvi_text)
+
+            if len(dvi_text.split()) > max_words:
+                # Over budget: one rewrite pass, then a hard trim as last resort,
+                # so the spoken clip fits the gap (checked PASS/FAIL downstream).
+                print(
+                    f"Narration at {silence['start']:.1f}s is {len(dvi_text.split())} words "
+                    f"(limit {max_words}); asking for a shorter version"
+                )
+                shorter, usage, _ = invoke_claude(shorten_prompt(dvi_text, max_words), CLAUDE_MAX_TOKENS)
+                bedrock_input_tokens += usage.get("input_tokens", 0)
+                bedrock_output_tokens += usage.get("output_tokens", 0)
+                bedrock_thinking_tokens += (
+                    usage.get("output_tokens_details", {}).get("thinking_tokens", 0)
+                )
+                shorter = clean_narration(shorter)
+                if shorter:
+                    dvi_text = shorter
+                if len(dvi_text.split()) > max_words:
+                    dvi_text = hard_trim(dvi_text, max_words)
+                shortened_count += 1
         except Exception as e:
             print(f"Claude error at {silence['start']:.1f}s: {e}")
             dvi_text = ""
@@ -218,12 +274,14 @@ Narration:"""
             fallback_count += 1
             print(f"Using fallback narration at {silence['start']:.1f}s: {dvi_text}")
 
-        dvi_segments.append({
+        segment = {
             "start": silence["start"],
             "end": silence["end"],
             "duration": silence["duration"],
             "dvi_text": dvi_text,
-        })
+        }
+        dvi_segments.append(segment)
+        previous = segment
 
     output_key = f"dvi/{video_id}/dvi-segments.json"
     s3.put_object(
@@ -245,5 +303,6 @@ Narration:"""
             "bedrock_output_tokens": bedrock_output_tokens,
             "bedrock_thinking_tokens": bedrock_thinking_tokens,
             "fallback_narrations": fallback_count,
+            "shortened_narrations": shortened_count,
         },
     }

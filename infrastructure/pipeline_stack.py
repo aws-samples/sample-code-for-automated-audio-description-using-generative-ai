@@ -148,7 +148,8 @@ class PipelineStack(Stack):
         bedrock_resources = []
         for model_id in (pegasus_model_id, claude_model_id):
             base_id = _base_model_id(model_id)
-            for prefix in ("us", "global", "eu", "apac"):
+            configured_prefix = model_id[: -len(base_id) - 1] if model_id != base_id else "us"
+            for prefix in sorted({configured_prefix, "global"}):
                 bedrock_resources.append(
                     f"arn:aws:bedrock:{self.region}:{self.account}:inference-profile/{prefix}.{base_id}"
                 )
