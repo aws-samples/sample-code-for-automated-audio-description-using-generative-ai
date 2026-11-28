@@ -112,10 +112,15 @@ def hard_trim(text, max_words):
     if len(words) <= max_words:
         return text
     kept = " ".join(words[:max_words])
-    # If a sentence ends inside the kept part, stop there instead of mid-sentence.
+    # Prefer ending at a sentence boundary inside the kept part; a complete
+    # shorter sentence reads better than one cut mid-clause.
     last_end = max(kept.rfind(". "), kept.rfind("! "), kept.rfind("? "))
-    if last_end > len(kept) // 2:
+    if last_end > 0:
         return kept[: last_end + 1]
+    # Otherwise end at a clause boundary in the second half, if there is one.
+    last_comma = max(kept.rfind(", "), kept.rfind("; "))
+    if last_comma > len(kept) // 2:
+        return kept[:last_comma] + "."
     return kept.rstrip(",;:") + "."
 
 
@@ -208,12 +213,12 @@ Timestamp: {silence['start']:.1f} seconds
 Available silence duration: {silence['duration']:.1f} seconds
 {previous_narration_block(previous)}
 Write the audio description narration following these rules:
+- Length is the first constraint: at most {max_words} words, ideally about {max(3, int(max_words * 0.7))}. Count your words. If you cannot fit everything, keep only what is essential for comprehension.
 - Describe only what is seen — never interpret motivations, emotions, or meaning
 - Use present tense, third person
 - Be objective, simple, and succinct
 - Prioritize information essential for comprehension
 - Match the tone and style of the content
-- Hard limit: {max_words} words (narration at a natural pace of ~150 words per minute); aim for fewer, around {max(3, int(max_words * 0.8))}, so the voice finishes before dialogue resumes
 - Write a single flowing sentence or two short sentences — no bullet points
 - Do not start with "We see" or "The screen shows"
 - Reply with the narration text only, no preamble, labels, or quotation marks

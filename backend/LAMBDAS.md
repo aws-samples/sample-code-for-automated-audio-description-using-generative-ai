@@ -252,7 +252,7 @@ a small cleanup strips a stray `Narration:` label or wrapping quotes.
 **Key decision — enforce the word budget after generation, and give the model
 continuity.** Sonnet 5.5 writes richer descriptions than 4.5 and, left to itself, overshoots
 the `duration × 2.5` cap on some segments (the first test run produced two FAIL clips that
-way). The prompt now states the cap as a hard limit and an 80 % target, and the code counts
+way). The prompt now puts length first, as a hard cap with a ~70 % target, and the code counts
 the words that come back: an over-budget narration gets one rewrite request
 (`shorten_prompt`) and, if still too long, a `hard_trim` to the limit at a sentence
 boundary. Each occurrence is counted in `cost_metadata.shortened_narrations`. The prompt
