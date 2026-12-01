@@ -23,25 +23,76 @@ CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
 }
 
-# ---- Pricing (us-east-1, as of 2025) ----
+# ---- Pricing (us-east-1, on-demand / standard tier) ----
+# Bedrock and Polly figures were read from the AWS Price List API on 2026-11-28:
+#   aws pricing get-products --service-code AmazonBedrockFoundationModels \
+#       --region us-east-1 --filters Type=TERM_MATCH,Field=regionCode,Value=us-east-1 \
+#                                    Type=TERM_MATCH,Field=model,Value="Claude Sonnet 5.5"
+#   (same call with Value="TwelveLabs Pegasus 1.5"), and
+#   aws pricing get-products --service-code AmazonPolly --region us-east-1 \
+#       --filters Type=TERM_MATCH,Field=regionCode,Value=us-east-1
+# Human-readable equivalents: https://aws.amazon.com/bedrock/pricing/ and
+# https://aws.amazon.com/polly/pricing/. Prices vary by Region and change over
+# time; this table is an estimate for the cost dashboard, not a bill.
 PRICING = {
     "step_functions": {"per_transition": 0.000025},
     "lambda": {"per_request": 0.0000002, "per_gb_second": 0.0000166667},
     "transcribe": {"per_second": 0.00040},
     "bedrock": {
+        # Twelve Labs Pegasus (1.5 and 1.2 share the same list price). Pegasus
+        # INPUT is billed per second of VIDEO submitted, NOT per input token.
+        # Price List usagetype USE1_inputVideoSecond-Units / USE1_outputTokenCount-Units.
         "pegasus": {
-            # Twelve Labs Pegasus 1.2 on Bedrock (on-demand, us-east-1, Global
-            # cross-region inference). Pegasus INPUT is billed per second of
-            # VIDEO submitted, NOT per input token — input tokens are not billed.
             "input_per_video_second": 0.00049,   # $0.00049 / video-second
             "output_per_1k_tokens": 0.0075,       # $7.50 / 1M output tokens
         },
-        "claude_sonnet": {"input_per_1k_tokens": 0.003, "output_per_1k_tokens": 0.015},
+        # Anthropic Claude Sonnet 5.5, geo ("us.") inference profile, standard tier.
+        # Price List usagetype USE1_input_tokens_standard-Units ($2.20/1M) and
+        # USE1_output_tokens_standard-Units ($11/1M). The "global." profile is
+        # cheaper ($2.00 / $10.00 per 1M). Thinking tokens bill as output tokens.
+        "claude_sonnet_5_5": {"input_per_1k_tokens": 0.0022, "output_per_1k_tokens": 0.011},
+        # Anthropic Claude Sonnet 4.5 (kept for executions recorded before the
+        # upgrade): $3.30 / $16.50 per 1M on the geo profile.
+        "claude_sonnet_4_5": {"input_per_1k_tokens": 0.0033, "output_per_1k_tokens": 0.0165},
     },
-    "polly": {"per_character_neural": 0.000016, "per_character_standard": 0.000004},
+    # Price List usagetypes USE1-SynthesizeSpeech{Generative,Neural,}-Characters.
+    "polly": {
+        "per_character_generative": 0.000030,  # $30 / 1M characters
+        "per_character_neural": 0.000016,      # $16 / 1M characters
+        "per_character_standard": 0.000004,    # $4 / 1M characters
+        "per_character_long-form": 0.000100,   # $100 / 1M characters
+    },
     "dynamodb": {"per_wcu": 0.00000125, "per_rcu": 0.00000025},
     "s3": {"per_put": 0.000005, "per_get": 0.0000004},
 }
+
+# Default model assumed for GenerateDVI steps whose cost_metadata predates the
+# model_id field (executions from before the Sonnet 5.5 upgrade).
+LEGACY_CLAUDE_PRICING_KEY = "claude_sonnet_4_5"
+# Default Polly engine for SynthesizeAudio steps that predate per-engine data.
+LEGACY_POLLY_ENGINE = "neural"
+
+
+def _claude_pricing(model_id):
+    """Pick the Claude price row and a display label from the model ID."""
+    mid = (model_id or "").lower()
+    if "sonnet-5-5" in mid:
+        return PRICING["bedrock"]["claude_sonnet_5_5"], "Claude Sonnet 5.5"
+    if "sonnet-4-5" in mid:
+        return PRICING["bedrock"]["claude_sonnet_4_5"], "Claude Sonnet 4.5"
+    if not mid:
+        return PRICING["bedrock"][LEGACY_CLAUDE_PRICING_KEY], "Claude Sonnet"
+    # Unknown Claude model: price at the current default and say which one.
+    return PRICING["bedrock"]["claude_sonnet_5_5"], f"Claude ({model_id}, priced as Sonnet 5.5)"
+
+
+def _pegasus_label(model_id):
+    mid = (model_id or "").lower()
+    if "pegasus-1-5" in mid:
+        return "Pegasus 1.5"
+    if "pegasus-1-2" in mid:
+        return "Pegasus 1.2"
+    return "Pegasus"
 
 # Version-specific state-to-Lambda-function mappings
 STATE_TO_FUNCTION = {
@@ -243,17 +294,18 @@ def _estimate_downstream_costs(costs, invocations, version):
             output_tokens = meta.get("bedrock_output_tokens", 0)
             if video_seconds > 0 or output_tokens > 0:
                 pricing = PRICING["bedrock"]["pegasus"]
+                label = _pegasus_label(meta.get("model_id"))
                 input_cost = video_seconds * pricing["input_per_video_second"]
                 output_cost = (output_tokens / 1000) * pricing["output_per_1k_tokens"]
                 costs.append({
                     "service": "Bedrock",
-                    "description": "Pegasus video input",
+                    "description": f"{label} video input",
                     "usage": f"{round(video_seconds, 1)} video-sec",
                     "cost_usd": round(input_cost, 8),
                 })
                 costs.append({
                     "service": "Bedrock",
-                    "description": "Pegasus output",
+                    "description": f"{label} output",
                     "usage": f"{output_tokens} tokens",
                     "cost_usd": round(output_cost, 8),
                 })
@@ -305,19 +357,25 @@ def _estimate_downstream_costs(costs, invocations, version):
             input_tokens = meta.get("bedrock_input_tokens", 0)
             output_tokens = meta.get("bedrock_output_tokens", 0)
             if input_tokens > 0 or output_tokens > 0:
-                pricing = PRICING["bedrock"]["claude_sonnet"]
+                pricing, label = _claude_pricing(meta.get("model_id"))
+                thinking_tokens = meta.get("bedrock_thinking_tokens", 0) or 0
                 input_cost = (input_tokens / 1000) * pricing["input_per_1k_tokens"]
                 output_cost = (output_tokens / 1000) * pricing["output_per_1k_tokens"]
                 costs.append({
                     "service": "Bedrock",
-                    "description": "Claude Sonnet input",
+                    "description": f"{label} input",
                     "usage": f"{input_tokens} tokens",
                     "cost_usd": round(input_cost, 8),
                 })
+                output_usage = f"{output_tokens} tokens"
+                if thinking_tokens:
+                    # Thinking tokens are already included in output_tokens and
+                    # billed at the output rate; shown for transparency only.
+                    output_usage += f" (incl. {thinking_tokens} thinking)"
                 costs.append({
                     "service": "Bedrock",
-                    "description": "Claude Sonnet output",
-                    "usage": f"{output_tokens} tokens",
+                    "description": f"{label} output",
+                    "usage": output_usage,
                     "cost_usd": round(output_cost, 8),
                 })
             else:
@@ -333,14 +391,26 @@ def _estimate_downstream_costs(costs, invocations, version):
         # Polly
         if state == "SynthesizeAudio":
             chars = meta.get("polly_characters", 0)
-            if chars > 0:
-                cost = chars * PRICING["polly"]["per_character_neural"]
-                costs.append({
-                    "service": "Polly",
-                    "description": "Speech synthesis (neural)",
-                    "usage": f"{chars} characters",
-                    "cost_usd": round(cost, 8),
-                })
+            by_engine = meta.get("polly_characters_by_engine") or {}
+            if not by_engine and chars > 0:
+                # Older executions only reported a total; the engine (if any)
+                # is in polly_engine, otherwise assume the pre-upgrade default.
+                by_engine = {meta.get("polly_engine") or LEGACY_POLLY_ENGINE: chars}
+            if by_engine:
+                voice = meta.get("polly_voice_id")
+                for engine, engine_chars in by_engine.items():
+                    rate = PRICING["polly"].get(
+                        f"per_character_{engine}", PRICING["polly"]["per_character_generative"]
+                    )
+                    cost = engine_chars * rate
+                    description = f"Speech synthesis ({engine}"
+                    description += f", {voice})" if voice else ")"
+                    costs.append({
+                        "service": "Polly",
+                        "description": description,
+                        "usage": f"{engine_chars} characters",
+                        "cost_usd": round(cost, 8),
+                    })
             else:
                 # Graceful degradation: flag unavailable rather than a silent $0.
                 costs.append({

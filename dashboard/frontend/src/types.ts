@@ -1,3 +1,9 @@
+export interface DeliverableFile {
+  key: string;
+  filename: string;
+  size_bytes: number;
+}
+
 export interface VideoEntry {
   key: string;
   filename: string;
@@ -5,6 +11,7 @@ export interface VideoEntry {
   video_id: string;
   last_modified: string;
   size_bytes: number;
+  deliverables?: DeliverableFile[];
 }
 
 export interface DviSegment {
@@ -33,6 +40,13 @@ export interface ProcessingSummary {
     total_silence_duration: number;
   };
   segments: SegmentSummaryDetail[];
+  language?: {
+    language_code: string;
+    language_name?: string;
+    voice_id?: string;
+    polly_engine?: string;
+    synthetic_voice?: boolean;
+  };
 }
 
 export interface AppState {

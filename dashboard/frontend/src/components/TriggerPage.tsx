@@ -10,6 +10,8 @@ import PreviewPlayer from "./PreviewPlayer";
 import TriggerButton from "./TriggerButton";
 import ExecutionProgress from "./ExecutionProgress";
 import VideoUpload from "./VideoUpload";
+import LanguageSelector from "./LanguageSelector";
+import { DEFAULT_LANGUAGE_CODE, findLanguage } from "../languages";
 
 const TERMINAL_STATES = ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"];
 const POLL_INTERVAL_MS = 10_000;
@@ -26,6 +28,10 @@ function TriggerPage() {
   const [triggerError, setTriggerError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [minSilenceGap, setMinSilenceGap] = useState(4);
+  const [languageCode, setLanguageCode] = useState(DEFAULT_LANGUAGE_CODE);
+  const [voiceId, setVoiceId] = useState(
+    findLanguage(DEFAULT_LANGUAGE_CODE).voices[0],
+  );
 
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -110,7 +116,10 @@ function TriggerPage() {
     setTriggerLoading(true);
     setTriggerError(null);
     try {
-      const result = await startExecution(selectedVideo.video_id, minSilenceGap);
+      const result = await startExecution(selectedVideo.video_id, minSilenceGap, {
+        languageCode,
+        voiceId,
+      });
       const initialStatus: ExecutionStatus = {
         execution_arn: result.execution_arn,
         status: "RUNNING",
@@ -134,7 +143,7 @@ function TriggerPage() {
     } finally {
       setTriggerLoading(false);
     }
-  }, [selectedVideo, startPolling]);
+  }, [selectedVideo, startPolling, minSilenceGap, languageCode, voiceId]);
 
   return (
     <div className="flex flex-1 min-h-0 flex-col md:flex-row">
@@ -172,6 +181,15 @@ function TriggerPage() {
             <span>15s</span>
           </div>
         </div>
+
+        <LanguageSelector
+          languageCode={languageCode}
+          voiceId={voiceId}
+          onChange={(code, voice) => {
+            setLanguageCode(code);
+            setVoiceId(voice);
+          }}
+        />
 
         <div className="flex flex-col gap-3">
           <TriggerButton

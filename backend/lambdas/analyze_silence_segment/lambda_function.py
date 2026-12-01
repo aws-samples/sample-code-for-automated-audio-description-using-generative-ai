@@ -1,7 +1,13 @@
-"""Analyze silence segment clips using Twelve Labs Pegasus video model.
+"""Analyze silence segment clips using the Twelve Labs Pegasus video model.
 
 Each clip includes context padding around the silence gap to provide
 narrative context for more accurate visual descriptions.
+
+Model: TwelveLabs Pegasus 1.5 (``twelvelabs.pegasus-1-5-v1:0``). Pegasus 1.5 is
+served through cross-Region inference only, so ``PEGASUS_MODEL_ID`` must be a
+geo or global inference profile ID (``us.`` / ``global.`` prefix), never the
+bare foundation-model ID. Request/response schema per
+https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-pegasus-1-5.html
 """
 import json
 import os
@@ -11,27 +17,56 @@ from botocore.client import Config
 
 s3 = boto3.client("s3")
 
-MODEL_ID = os.environ.get("PEGASUS_MODEL_ID", "us.twelvelabs.pegasus-1-2-v1:0")
+MODEL_ID = os.environ.get("PEGASUS_MODEL_ID", "us.twelvelabs.pegasus-1-5-v1:0")
+# Optional. Pegasus 1.5 resolves the inference profile from the model ID alone,
+# so this header is no longer required. It is still honoured when set so that
+# deployments that pin an application inference profile keep working.
 INFERENCE_PROFILE_ARN = os.environ.get("PEGASUS_INFERENCE_PROFILE_ARN", "")
 
 # Minimum segment duration (seconds) for Pegasus to accept
 MIN_SEGMENT_DURATION = 1.0
 
+# Pegasus 1.5 limits: maxOutputTokens min 512, max 98304 (see docs link above).
+PEGASUS_MIN_OUTPUT_TOKENS = 512
+PEGASUS_MAX_OUTPUT_TOKENS = 98304
+MAX_OUTPUT_TOKENS = min(
+    PEGASUS_MAX_OUTPUT_TOKENS,
+    max(PEGASUS_MIN_OUTPUT_TOKENS, int(os.environ.get("PEGASUS_MAX_OUTPUT_TOKENS", "2048"))),
+)
+TEMPERATURE = float(os.environ.get("PEGASUS_TEMPERATURE", "0.2"))
+
 
 def create_bedrock_client():
-    """Create a Bedrock client with the inference profile header."""
+    """Create a Bedrock Runtime client (optionally pinning an inference profile)."""
     client = boto3.client(
         "bedrock-runtime",
         region_name=os.environ.get("AWS_REGION", "us-east-1"),
         config=Config(signature_version="v4"),
     )
-    client.meta.events.register(
-        "before-call.bedrock-runtime.InvokeModel",
-        lambda params, **kwargs: params["headers"].update(
-            {"X-Amzn-Bedrock-Inference-Profile-Arn": INFERENCE_PROFILE_ARN}
-        ),
-    )
+    if INFERENCE_PROFILE_ARN:
+        client.meta.events.register(
+            "before-call.bedrock-runtime.InvokeModel",
+            lambda params, **kwargs: params["headers"].update(
+                {"X-Amzn-Bedrock-Inference-Profile-Arn": INFERENCE_PROFILE_ARN}
+            ),
+        )
     return client
+
+
+def _extract_message(result):
+    """Return the analysis text from a Pegasus response body.
+
+    Pegasus 1.5 (and 1.2) return the text in ``message``. The remaining keys are
+    kept as a defensive fallback so a schema tweak degrades to raw JSON instead
+    of a crash.
+    """
+    return (
+        result.get("message")
+        or result.get("output", {}).get("message")
+        or (result.get("content") or [{}])[0].get("text")
+        or result.get("completion")
+        or json.dumps(result)
+    )
 
 
 def lambda_handler(event, context):
@@ -59,6 +94,7 @@ def lambda_handler(event, context):
     # 0. Errored segments still count their video-seconds since the clip was
     # submitted before the error.
     total_video_seconds = 0.0
+    truncated_segments = 0
 
     for segment in segments:
         if segment["duration"] < MIN_SEGMENT_DURATION:
@@ -92,13 +128,18 @@ def lambda_handler(event, context):
             "during a pause in dialogue."
         )
 
+        # Pegasus 1.5 request schema. "analysis_mode": "general" is the default
+        # free-form mode (the alternative, time_based_metadata, returns
+        # timestamped segments and forbids inputPrompt). The S3 bucket must be
+        # in the same Region as the request, even with a geo/global profile.
         request_body = {
+            "analysis_mode": "general",
             "inputPrompt": prompt,
             "mediaSource": {
                 "s3Location": {"uri": s3_uri, "bucketOwner": bucket_owner}
             },
-            "temperature": 0.2,
-            "maxOutputTokens": 2048,
+            "temperature": TEMPERATURE,
+            "maxOutputTokens": MAX_OUTPUT_TOKENS,
         }
 
         try:
@@ -109,26 +150,34 @@ def lambda_handler(event, context):
                 body=json.dumps(request_body),
             )
             result = json.loads(response["body"].read().decode())
-            analysis = (
-                result.get("message")
-                or result.get("output", {}).get("message")
-                or result.get("content", [{}])[0].get("text")
-                or result.get("completion")
-                or json.dumps(result)
-            )
+            analysis = _extract_message(result)
 
-            # Accumulate token usage. Prefer the parsed response body
-            # (InputTokenCount/OutputTokenCount), falling back to the Bedrock
-            # response metadata headers when the body omits the counts.
+            # Pegasus 1.5 reports "stopReason" ("stop" | "length"); 1.2 used
+            # "finishReason". A "length" stop means the description was cut at
+            # maxOutputTokens; record it so the run can be inspected.
+            stop_reason = result.get("stopReason") or result.get("finishReason")
+            if stop_reason == "length":
+                truncated_segments += 1
+                print(
+                    f"Pegasus output truncated at {MAX_OUTPUT_TOKENS} tokens for "
+                    f"segment {segment['segment_index']}"
+                )
+
+            # Accumulate token usage. Pegasus 1.5 returns snake_case
+            # input_tokens/output_tokens in the body; 1.2 used
+            # InputTokenCount/OutputTokenCount. Fall back to the Bedrock
+            # response headers when the body omits the counts.
             headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
             input_tokens = (
-                result.get("InputTokenCount")
+                result.get("input_tokens")
+                or result.get("InputTokenCount")
                 or result.get("usage", {}).get("input_tokens")
                 or headers.get("x-amzn-bedrock-input-token-count")
                 or 0
             )
             output_tokens = (
-                result.get("OutputTokenCount")
+                result.get("output_tokens")
+                or result.get("OutputTokenCount")
                 or result.get("usage", {}).get("output_tokens")
                 or headers.get("x-amzn-bedrock-output-token-count")
                 or 0
@@ -151,7 +200,9 @@ def lambda_handler(event, context):
     s3.put_object(
         Bucket=bucket,
         Key=output_key,
-        Body=json.dumps({"segment_analyses": segment_analyses}, indent=2),
+        Body=json.dumps(
+            {"model_id": MODEL_ID, "segment_analyses": segment_analyses}, indent=2
+        ),
     )
 
     return {
@@ -160,8 +211,10 @@ def lambda_handler(event, context):
         "bucket": bucket,
         "segments_analyzed": len(segment_analyses),
         "cost_metadata": {
+            "model_id": MODEL_ID,
             "pegasus_video_seconds": total_video_seconds,
             "bedrock_input_tokens": total_input_tokens,
             "bedrock_output_tokens": total_output_tokens,
+            "truncated_segments": truncated_segments,
         },
     }

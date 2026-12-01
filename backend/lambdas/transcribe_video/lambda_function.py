@@ -13,6 +13,7 @@ import boto3
 
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 transcribe = boto3.client("transcribe", region_name=REGION)
+DEFAULT_LANGUAGE_CODE = os.environ.get("DEFAULT_LANGUAGE_CODE", "en-US")
 
 
 def lambda_handler(event, context):
@@ -41,12 +42,15 @@ def lambda_handler(event, context):
     short_id = uuid.uuid4().hex[:8]
     job_name = f"{video_id}-transcribe-{short_id}"
     media_uri = f"s3://{bucket}/input/{video_id}.mp4"
+    # Resolved and validated by ValidateInput; the default keeps direct
+    # invocations without a "language" object working.
+    language_code = (event.get("language") or {}).get("language_code") or DEFAULT_LANGUAGE_CODE
 
     transcribe.start_transcription_job(
         TranscriptionJobName=job_name,
         Media={"MediaFileUri": media_uri},
         MediaFormat="mp4",
-        LanguageCode="en-US",
+        LanguageCode=language_code,
         OutputBucketName=bucket,
         OutputKey=f"transcribe/{video_id}/transcribe.json",
         Settings={"ShowSpeakerLabels": True, "MaxSpeakerLabels": 10},
@@ -57,5 +61,6 @@ def lambda_handler(event, context):
         "bucket": bucket,
         "transcribe_job_name": job_name,
         "transcribe_status": "IN_PROGRESS",
+        "language_code": language_code,
         "transcribe_output": f"s3://{bucket}/transcribe/{video_id}/transcribe.json",
     }

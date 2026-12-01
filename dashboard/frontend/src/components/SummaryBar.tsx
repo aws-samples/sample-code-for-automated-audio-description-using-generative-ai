@@ -61,6 +61,23 @@ function SummaryBar({ summary }: SummaryBarProps) {
           {total_silence_duration.toFixed(1)}s
         </span>
       </div>
+      {summary.language && (
+        <div className="flex items-center gap-1.5 text-[13px]">
+          <span className="text-[var(--on-surface-muted)] font-medium">
+            Language
+          </span>
+          <span className="text-[var(--on-surface)] font-semibold">
+            {summary.language.language_code}
+            {summary.language.voice_id
+              ? ` · ${summary.language.voice_id}${
+                  summary.language.polly_engine
+                    ? ` (${summary.language.polly_engine})`
+                    : ""
+                }`
+              : ""}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

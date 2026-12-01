@@ -5,6 +5,7 @@ import VideoSelector from "./VideoSelector";
 import VideoPlayer from "./VideoPlayer";
 import SegmentPanel from "./SegmentPanel";
 import SummaryBar from "./SummaryBar";
+import DownloadsPanel from "./DownloadsPanel";
 
 export interface VideoPlayerHandle {
   seekTo: (time: number) => void;
@@ -15,7 +16,6 @@ export type VideoPlayerRef = VideoPlayerHandle;
 function ViewerPage() {
   // Used by handleVideoSelect and SummaryBar integration
   const [selectedVideo, setSelectedVideo] = useState<VideoEntry | null>(null);
-  void selectedVideo;
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [segments, setSegments] = useState<DviSegment[]>([]);
   const [summary, setSummary] = useState<ProcessingSummary | null>(null);
@@ -102,6 +102,22 @@ function ViewerPage() {
       {summary && (
         <div className="flex-none">
           <SummaryBar summary={summary} />
+        </div>
+      )}
+
+      <p
+        className="flex-none text-xs text-[var(--on-surface-muted)]"
+        role="note"
+      >
+        Audio description in these videos is spoken by a synthetic voice
+        (Amazon Polly) reading narration written by a generative AI model.
+        Review it before publishing and tell your audience that a synthetic
+        voice is used.
+      </p>
+
+      {selectedVideo && (
+        <div className="flex-none">
+          <DownloadsPanel video={selectedVideo} />
         </div>
       )}
 

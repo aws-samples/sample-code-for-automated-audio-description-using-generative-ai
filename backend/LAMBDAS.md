@@ -30,6 +30,7 @@ The state machine (`dvi-narration-pipeline`) runs these steps in order:
 | #   | Step (SFN state)       | Lambda dir                 | Memory  | Timeout | Layer / extras            |
 | --- | ---------------------- | -------------------------- | ------- | ------- | ------------------------- |
 | 1   | ValidateInput          | `validate_input`           | 1024 MB | 120 s   | FFmpeg layer              |
+| 1b  | ResolveLanguage (Pass) | —                          | —       | —       | copies `language` to `$`  |
 | 2   | StartTranscribe + poll | `transcribe_video`         | 512 MB  | 900 s   | —                         |
 | 3   | DetectSilences         | `silence_detection`        | 512 MB  | 300 s   | —                         |
 | 4   | ExtractSegments        | `extract_silence_segments` | 3008 MB | 900 s   | FFmpeg, 10 GB ephemeral   |
@@ -71,6 +72,15 @@ validated in seconds without a multi-gigabyte download. The duration it extracts
 persisted to `input-metadata.json` and reused downstream (notably by silence detection
 for trailing-silence math, and by the cost calculator).
 
+**Per-execution language.** The step receives the whole execution input, so the optional
+`language_code` and `voice_id` fields can be absent. `resolve_language` checks them
+against `LANGUAGES` (10 languages; every voice supports Polly generative and neural) and
+returns `{language_code, language_name, voice_id, words_per_second}`; an unsupported
+language or a voice from another language fails the execution here, before any paid
+step. Defaults: `en-US` and `Matthew` (stack context `defaultLanguageCode` and
+`pollyVoiceId`). The `ResolveLanguage` Pass state copies the object to `$.language`, and
+every later step receives it in its payload.
+
 ## 2. `transcribe_video` — dual-mode start/poll
 
 **Config:** 512 MB, 900 s.
@@ -91,7 +101,8 @@ cycle that repeats until status is `COMPLETED`. This keeps the Lambda short-live
 cheap (you don't pay Lambda compute while waiting) and moves the orchestration where it
 belongs.
 
-**Transcribe settings:** `LanguageCode="en-US"`, `ShowSpeakerLabels=True`,
+**Transcribe settings:** `LanguageCode` from `$.language.language_code` (default
+`en-US`), `ShowSpeakerLabels=True`,
 `MaxSpeakerLabels=10`. Speaker labels segment the audio by who's talking, which produces
 the `audio_segments` array the next step relies on.
 
@@ -176,25 +187,33 @@ analysis clips — encode speed matters, visual quality doesn't.
 
 ## 5. `analyze_silence_segment` — describe what's on screen (Pegasus)
 
-**Config:** 512 MB, 300 s. Env: `PEGASUS_MODEL_ID`, `PEGASUS_INFERENCE_PROFILE_ARN`.
+**Config:** 512 MB, 300 s. Env: `PEGASUS_MODEL_ID` (default `us.twelvelabs.pegasus-1-5-v1:0`),
+optional `PEGASUS_MAX_OUTPUT_TOKENS` (default 2048), `PEGASUS_TEMPERATURE` (default 0.2),
+`PEGASUS_INFERENCE_PROFILE_ARN` (optional, see below).
 **Reads:** `silence-segments/{video_id}/segments-metadata.json` + the clips.
 **Writes:** `analyses/{video_id}/segment-analyses.json`.
 
-Sends each clip to **Twelve Labs Pegasus 1.2** (a video-understanding model) via Bedrock
+Sends each clip to **Twelve Labs Pegasus 1.5** (a video-understanding model) via Bedrock
 and stores a plain-language description of the visuals.
 
-**Key decision — the Bedrock client needs an inference-profile header.** Pegasus is
-invoked through a Bedrock inference profile, which requires a custom header that the
-standard SDK call doesn't set. The function registers an event hook to inject it:
+**Key decision — call the cross-Region inference profile by ID.** Pegasus 1.5 is served
+through cross-Region inference only, so `modelId` must be the geo (`us.`) or global
+(`global.`) inference profile ID, never the bare `twelvelabs.pegasus-1-5-v1:0`. Bedrock
+resolves the profile from that ID; the `X-Amzn-Bedrock-Inference-Profile-Arn` header the
+1.2 version injected is no longer required. The hook is still registered when
+`PEGASUS_INFERENCE_PROFILE_ARN` is set, for deployments that pin an application inference
+profile. The S3 bucket must be in the same Region as the request even with a geo/global
+profile.
 
-```python
-client.meta.events.register(
-    "before-call.bedrock-runtime.InvokeModel",
-    lambda params, **kwargs: params["headers"].update(
-        {"X-Amzn-Bedrock-Inference-Profile-Arn": INFERENCE_PROFILE_ARN}
-    ),
-)
-```
+**Pegasus 1.5 request/response schema** ([docs](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-pegasus-1-5.html)).
+The request adds `"analysis_mode": "general"` (free-form text; the alternative
+`time_based_metadata` returns timestamped segments and forbids `inputPrompt`).
+`maxOutputTokens` is clamped to the model's 512–98304 range. The response carries the text
+in `message` and a `stopReason` of `stop` or `length` (1.2 used `finishReason`); a `length`
+stop is counted in `cost_metadata.truncated_segments`. Token counts arrive as snake_case
+`input_tokens`/`output_tokens` in the body (1.2 used `InputTokenCount`/`OutputTokenCount`);
+the function reads both spellings and falls back to the Bedrock response headers. Pegasus
+1.5 accepts clips up to 2 hours / 2 GB (1.2: 1 hour).
 
 **Key decision — the prompt is constrained to accessibility rules.** The prompt tells the
 model to describe only what is _visually observable_ — actions, settings, on-screen text,
@@ -207,20 +226,49 @@ whole run.
 
 **Cost reporting.** The step now emits an additive `cost_metadata` block in
 its return value for the cost dashboard:
-`{"pegasus_video_seconds": <sum of analyzed clip durations>, "bedrock_input_tokens": <sum>, "bedrock_output_tokens": <sum>}`.
+`{"model_id": "...", "pegasus_video_seconds": <sum of analyzed clip durations>, "bedrock_input_tokens": <sum>, "bedrock_output_tokens": <sum>, "truncated_segments": <n>}`.
 Pegasus **input is billed per second of video** (not per token), so `pegasus_video_seconds`
 — summed over the segments actually submitted (too-short skipped segments contribute 0) —
 is the billable input quantity; output is billed per token.
 
 ## 6. `generate_dvi` — turn analysis into narration (Claude)
 
-**Config:** 512 MB, 300 s. Env: `CLAUDE_MODEL_ID`.
+**Config:** 512 MB, 300 s. Env: `CLAUDE_MODEL_ID` (default `us.anthropic.claude-sonnet-5-5`),
+`CLAUDE_THINKING_TYPE` (default `between_tools`), `CLAUDE_EFFORT` (default `low`),
+optional `CLAUDE_MAX_TOKENS` (default 1024) and `CLAUDE_TEMPERATURE` (unset).
 **Reads:** `transcribe/{video_id}/silences.json`, `analyses/{video_id}/segment-analyses.json`.
 **Writes:** `dvi/{video_id}/dvi-segments.json`.
 
 Converts each raw visual analysis into a concise spoken-narration script using **Claude
-Sonnet 4.5**. It matches an analysis to its silence by timestamp
+Sonnet 5.5**. It matches an analysis to its silence by timestamp
 (`abs(a["start_time"] - silence["start"]) < 0.01`).
+
+**Key decision — configure thinking explicitly, and never emit empty narration.** Claude 5
+family models run [adaptive thinking](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-adaptive-thinking.html)
+by default: a request without a `thinking` field spends output tokens on reasoning (billed
+as output), and with a small `max_tokens` the model can stop on `max_tokens` before writing
+any text, leaving `content` with only a thinking block. Narration is a short, well-specified
+task, so the function sends Sonnet 5.5's lowest setting, `{"thinking": {"type":
+"between_tools"}, "output_config": {"effort": "low"}}` (`"disabled"` is rejected by this
+model). `temperature` is deprecated on Sonnet 5.5 and returns a `ValidationException`, so
+the request omits it unless `CLAUDE_TEMPERATURE` is set for an older model; likewise set
+`CLAUDE_THINKING_TYPE=none` and `CLAUDE_EFFORT=none` when pointing `CLAUDE_MODEL_ID` at
+Sonnet 4.5 or earlier. Three guards keep the gap voiced: the text is read from *every*
+`text` block (not `content[0]`, which may be a thinking block); an empty result triggers one
+retry with `4 × max_tokens`; and if that still yields nothing the first sentence of the
+Pegasus analysis is trimmed to the word budget and used instead (counted in
+`cost_metadata.fallback_narrations`). The prompt also asks for the narration text only, and
+a small cleanup strips a stray `Narration:` label or wrapping quotes.
+
+**Key decision — enforce the word budget after generation, and give the model
+continuity.** Sonnet 5.5 writes richer descriptions than 4.5 and, left to itself, overshoots
+the `duration × 2.5` cap on some segments (the first test run produced two FAIL clips that
+way). The prompt now puts length first, as a hard cap with a ~70 % target, and the code counts
+the words that come back: an over-budget narration gets one rewrite request
+(`shorten_prompt`) and, if still too long, a `hard_trim` to the limit at a sentence
+boundary. Each occurrence is counted in `cost_metadata.shortened_narrations`. The prompt
+also includes the narration spoken for the previous gap so consecutive descriptions don't
+restate "In a dim boxing gym…" every few seconds, which both reads better and saves words.
 
 **Key decision — budget the words to the available silence.** Narration has to fit inside
 the gap or it will collide with dialogue. The prompt caps length based on the gap
@@ -277,21 +325,34 @@ most essential information is covered"), so the word budget and prioritization a
 when space is tight. The guidance is **paraphrased in our own words**, not copied from any
 single proprietary style guide, so the sample stays freely distributable.
 
-`temperature=0.3` and `max_tokens=200` keep output tight and consistent.
+`max_tokens=1024` leaves headroom for the (disabled) thinking budget while the word cap in
+the prompt keeps the narration itself short; the model's default sampling is used because
+`temperature` is not accepted by Sonnet 5.5.
 
 **Cost reporting.** The step now emits an additive `cost_metadata` block
-`{"bedrock_input_tokens": <sum>, "bedrock_output_tokens": <sum>}`, summed from each Claude
-invocation's `result["usage"]` (errored invocations contribute 0), and consumed by the
-cost dashboard.
+`{"model_id": "...", "bedrock_input_tokens": <sum>, "bedrock_output_tokens": <sum>, "bedrock_thinking_tokens": <sum>, "fallback_narrations": <n>}`,
+summed from each Claude invocation's `result["usage"]` (errored invocations contribute 0;
+`thinking_tokens` comes from `usage.output_tokens_details` and is already included in
+`output_tokens`), and consumed by the cost dashboard, which picks the price row from
+`model_id`.
 
 ## 7. `synthesize_audio` — text to speech (Polly)
 
-**Config:** 512 MB, 300 s. Built with `pip_install=True` (bundles `mutagen`).
+**Config:** 512 MB, 300 s. Built with `pip_install=True` (bundles `mutagen`). Env:
+`POLLY_VOICE_ID` (default `Matthew`), `POLLY_ENGINE` (default `generative`), optional
+`POLLY_LANGUAGE_CODE`.
 **Reads:** `dvi/{video_id}/dvi-segments.json`.
 **Writes:** `audio/{video_id}/dvi_NNN.mp3` + `audio-metadata.json`.
 
-Synthesizes each narration line to MP3 with **Amazon Polly** (`VoiceId="Matthew"`,
-`Engine="neural"` for natural prosody).
+Synthesizes each narration line to MP3 with **Amazon Polly** using the **generative**
+engine (the most natural, expressive engine) and a configurable voice.
+
+**Key decision — fall back automatically when a voice lacks the engine.** Not every voice
+exists in every engine (Polly answers with `This voice does not support the selected
+engine`). Rather than fail the run, `synthesize_with_fallback` walks
+`generative → long-form → neural → standard` from the requested engine downward, remembers
+the engine that worked so the whole video is voiced consistently, and records it per clip
+(`engine`) and in `audio-metadata.json` (`engine_requested` / `engine_used`).
 
 **Key decision — measure the real audio length with `mutagen`.** Polly returns audio but
 not its duration, and we need to know whether each clip actually fits its silence gap. The
@@ -301,15 +362,17 @@ function reads the MP3 with `mutagen` to get the true length and records it in
 synth time (`pip_install=True`) rather than building a layer.
 
 **Cost reporting.** The step now emits an additive `cost_metadata` block
-`{"polly_characters": <sum>}` — billed characters equal the sum of `len(dvi_text)` across
-segments (synthesis uses `TextType="text"`, optionally cross-checked against the
-`x-amzn-RequestCharacters` response header)
+`{"polly_voice_id": "...", "polly_engine": "...", "polly_characters": <sum>, "polly_characters_by_engine": {"generative": <n>, ...}}`
+— billed characters equal the sum of `len(dvi_text)` across segments (synthesis uses
+`TextType="text"`, optionally cross-checked against the `x-amzn-RequestCharacters` response
+header). The per-engine split lets the cost dashboard price a run that fell back mid-way.
 
 ## 8. `mix_audio_tracks` — overlay narration onto the video (FFmpeg)
 
 **Config:** 3008 MB, 900 s, FFmpeg layer, **10 GB ephemeral storage**.
 **Reads:** `input/{video_id}.mp4`, `audio/{video_id}/audio-metadata.json` + the MP3s.
-**Writes:** `final/{video_id}-{timestamp}.mp4`.
+**Writes:** `final/{video_id}-{timestamp}.mp4` and `deliverables/{video_id}-{timestamp}/`
+(`ad-script.vtt`, `ad-script.dapt.ttml`, `ad-stem.wav`, `mix-r128.wav`, `manifest.json`).
 
 Downloads the original video and every narration clip, then uses an FFmpeg
 `filter_complex` to delay each narration clip to its timestamp and mix it onto the
@@ -329,6 +392,25 @@ off (with a slight `volume=1.5` boost on narration) keeps the original audio at 
 and the narration clearly audible. The video stream is copied (`-c:v copy`) — only audio is
 re-encoded — so mixing is fast and lossless for the picture. If there's no narration at
 all, the original is copied through unchanged.
+
+**Delivery files.** After the MP4, the same clips produce:
+
+- **AD script** from the clip start times and measured clip lengths (`ad_formats.py`):
+  WebVTT for an HTML `<track kind="descriptions">`, and a W3C
+  [DAPT](https://www.w3.org/TR/dapt/) As-recorded Script
+  (`daptm:scriptType="asRecorded"`, `daptm:scriptRepresents="visual.nonText"`). Each
+  Script Event is a `<div xml:id begin end daptm:represents>` with one `<p>` whose
+  `<audio src="ad-stem.wav" type="audio/wave" clipBegin clipEnd/>` points into the stem.
+  `validate_webvtt` and `validate_dapt` check the structure on every run; the results are
+  in `manifest.json` under `checks`.
+- **AD-only stem**: the same filter graph with the programme audio muted
+  (`volume=0`, `duration=first`), so the stem is exactly programme length and the
+  narration sits at the same gain as in the mix. 48 kHz, 24-bit, mono WAV.
+- **EBU R128 mix** (`loudness.py`): the mix is rendered to 32-bit float WAV, then
+  normalised with two-pass `loudnorm` (`I=-23`, `TP=-1`, measured values fed back,
+  `linear=true`) and measured again. The input and output loudness, the
+  `normalization_type` loudnorm used and a `within_tolerance` flag (±0.5 LU,
+  true peak ≤ -1 dBTP) are in `manifest.json` under `loudness`.
 
 ## 9. `record_execution_summary` — structured record + fit check
 
@@ -388,16 +470,23 @@ derives per-execution cost from the execution's own history.
 validateinput_result`, `AnalyzeSegments → analyzesegments_result`, `GenerateDVI →
 generatedvi_result`, `SynthesizeAudio → synthesizeaudio_result` — and reads
    `cost_metadata` from each step's `Payload`. Prices live in a single `PRICING` table
-   (us-east-1) so they're easy to update.
+   (us-east-1, read from the AWS Price List API; the exact `aws pricing get-products`
+   calls are quoted above the table) so they're easy to update.
 
 **Per-service sourcing:**
 
 - **Transcribe** is sourced from `ValidateInput`'s `duration_seconds` (the Transcribe
   states' `result_selector` strips usage) at $0.00040/sec.
-- **Pegasus** input is priced per video-second ($0.00049) and output per 1k tokens
-  ($0.0075 = $7.50/1M).
-- **Claude** is priced from tokens (input + output).
-- **Polly** is priced at the **neural** rate ($0.000016/char).
+- **Pegasus 1.5** input is priced per video-second ($0.00049) and output per 1k tokens
+  ($0.0075 = $7.50/1M); Pegasus 1.2 has the same list price. The label comes from
+  `cost_metadata.model_id`.
+- **Claude** is priced from tokens (input + output, thinking tokens included in output).
+  The price row is chosen from `cost_metadata.model_id`: Sonnet 5.5 on the `us.` profile is
+  $2.20 / $11.00 per 1M; executions recorded before the upgrade carry no `model_id` and are
+  priced as Sonnet 4.5 ($3.30 / $16.50 per 1M).
+- **Polly** is priced per engine from `polly_characters_by_engine`: **generative**
+  $0.000030/char, neural $0.000016, standard $0.000004, long-form $0.000100. Older
+  executions that only report a total are priced as neural.
 
 **Graceful degradation:** when usage data is genuinely absent, line items are labeled
 `(estimated)` (Transcribe/Pegasus, duration-based) or `(usage unavailable)`

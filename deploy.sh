@@ -33,8 +33,22 @@ echo ""
 # warns and lets the deploy continue so you can enable access in the console.
 # Requires AWS CLI v2.27.42+. Override the Anthropic FTU form values with the
 # BEDROCK_FTU_COMPANY / _WEBSITE / _INDUSTRY / _USECASE env vars if you like.
-PEGASUS_BASE_MODEL_ID="twelvelabs.pegasus-1-2-v1:0"
-CLAUDE_BASE_MODEL_ID="anthropic.claude-sonnet-4-5-20250929-v1:0"
+#
+# The pipeline invokes the models through cross-Region inference profiles
+# (PEGASUS_MODEL_ID / CLAUDE_MODEL_ID, defaults below; the CDK stack reads the
+# same variables at synth time). Marketplace agreements are keyed by the base
+# model ID, so the "us." / "global." prefix is stripped for the access check.
+PEGASUS_MODEL_ID="${PEGASUS_MODEL_ID:-us.twelvelabs.pegasus-1-5-v1:0}"
+CLAUDE_MODEL_ID="${CLAUDE_MODEL_ID:-us.anthropic.claude-sonnet-5-5}"
+POLLY_VOICE_ID="${POLLY_VOICE_ID:-Matthew}"
+POLLY_ENGINE="${POLLY_ENGINE:-generative}"
+export PEGASUS_MODEL_ID CLAUDE_MODEL_ID POLLY_VOICE_ID POLLY_ENGINE
+
+strip_profile_prefix() {
+    echo "$1" | sed -E 's/^(us|global|eu|apac|jp|au|ca|us-gov)\.//'
+}
+PEGASUS_BASE_MODEL_ID=$(strip_profile_prefix "$PEGASUS_MODEL_ID")
+CLAUDE_BASE_MODEL_ID=$(strip_profile_prefix "$CLAUDE_MODEL_ID")
 
 model_agreement_status() {
     aws bedrock get-foundation-model-availability \
@@ -93,11 +107,27 @@ ensure_model_access() {
 
 echo "Checking Amazon Bedrock model access..."
 if aws bedrock help >/dev/null 2>&1; then
-    ensure_model_access "$PEGASUS_BASE_MODEL_ID" "Twelve Labs Pegasus 1.2" "no"
-    ensure_model_access "$CLAUDE_BASE_MODEL_ID" "Anthropic Claude Sonnet 4.5" "yes"
+    ensure_model_access "$PEGASUS_BASE_MODEL_ID" "Twelve Labs Pegasus ($PEGASUS_BASE_MODEL_ID)" "no"
+    ensure_model_access "$CLAUDE_BASE_MODEL_ID" "Anthropic Claude ($CLAUDE_BASE_MODEL_ID)" "yes"
 else
     echo "  WARN: this AWS CLI doesn't support the 'aws bedrock' model-access commands (need v2.27.42+)."
     echo "  Skipping automatic enablement. Enable Pegasus and Claude in the Bedrock console before running the pipeline."
+fi
+echo ""
+
+# ---------------------------------------------------------------------------
+# Check that the Polly voice supports the requested engine (informational).
+# The synthesize_audio Lambda falls back to neural/standard automatically.
+# ---------------------------------------------------------------------------
+echo "Checking Amazon Polly voice $POLLY_VOICE_ID ($POLLY_ENGINE engine)..."
+VOICE_OK=$(aws polly describe-voices --engine "$POLLY_ENGINE" --region "$REGION" \
+    --query "length(Voices[?Id=='$POLLY_VOICE_ID'])" --output text 2>/dev/null || echo "0")
+if [ "$VOICE_OK" = "1" ]; then
+    echo "  OK: $POLLY_VOICE_ID supports the $POLLY_ENGINE engine in $REGION."
+else
+    echo "  WARN: $POLLY_VOICE_ID does not support the $POLLY_ENGINE engine in $REGION (or the check failed)."
+    echo "  The pipeline will fall back to the neural/standard engine for this voice."
+    echo "  List voices with: aws polly describe-voices --engine $POLLY_ENGINE --region $REGION"
 fi
 echo ""
 

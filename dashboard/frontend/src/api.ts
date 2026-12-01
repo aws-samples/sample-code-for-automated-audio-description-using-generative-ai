@@ -38,6 +38,17 @@ export async function fetchVideoUrl(key: string): Promise<string> {
   return data.url;
 }
 
+export async function fetchDownloadUrl(key: string): Promise<string> {
+  const headers = await authHeaders();
+  const encodedKey = encodeURIComponent(key);
+  const res = await fetch(`${API_BASE}/videos/${encodedKey}/url?download=1`, {
+    headers,
+  });
+  if (!res.ok) throw new Error("Failed to get download link");
+  const data = await res.json();
+  return data.url;
+}
+
 export async function fetchSegments(videoId: string): Promise<DviSegment[]> {
   const headers = await authHeaders();
   const res = await fetch(`${API_BASE}/videos/${videoId}/segments`, { headers });
@@ -116,11 +127,18 @@ export async function uploadVideo(
 export async function startExecution(
   videoId: string,
   minSilenceDuration?: number,
+  language?: { languageCode?: string; voiceId?: string },
 ): Promise<{ execution_arn: string; start_date: string }> {
   const headers = await authHeaders();
   const body: Record<string, unknown> = { video_id: videoId };
   if (minSilenceDuration !== undefined) {
     body.min_silence_duration = minSilenceDuration;
+  }
+  if (language?.languageCode) {
+    body.language_code = language.languageCode;
+  }
+  if (language?.voiceId) {
+    body.voice_id = language.voiceId;
   }
   const res = await fetch(`${API_BASE}/trigger/executions`, {
     method: "POST",
